@@ -475,7 +475,7 @@ async function withFileLocks<T>(files: string[], run: () => Promise<T>): Promise
 
 async function atomicWrite(file: string, content: string): Promise<void> {
   // Replacements must preserve the target and permissions of existing logs.
-  let mode = 0o666;
+  let mode: number | undefined;
   try {
     file = await realpath(file);
     mode = (await stat(file)).mode & 0o777;
@@ -487,9 +487,11 @@ async function atomicWrite(file: string, content: string): Promise<void> {
   let owned = false;
   let published = false;
   try {
-    const handle = await open(temporary, "wx", mode);
+    const handle = await open(temporary, "wx", mode ?? 0o666);
     owned = true;
     try {
+      // open() applies the umask; chmod restores an existing log's exact mode.
+      if (mode !== undefined) await handle.chmod(mode);
       await handle.writeFile(content, "utf8");
     } finally {
       await handle.close();

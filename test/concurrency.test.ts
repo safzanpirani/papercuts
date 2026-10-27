@@ -246,6 +246,20 @@ test("preserves private log permissions during lifecycle replacements", async ()
   await expectClean(root);
 });
 
+test("preserves group-writable log permissions under a restrictive umask", async () => {
+  const { root, environment, entry } = await store("tool");
+  const files = [entry.file, join(root, "subject", "PAPERCUTS.md"), environment.PAPERCUTS_GLOBAL_FILE];
+  for (const file of files) await chmod(file, 0o664);
+  const previous = process.umask(0o022);
+  try {
+    await bumpPapercut(entry.id, { environment });
+  } finally {
+    process.umask(previous);
+  }
+  for (const file of files) expect((await stat(file)).mode & 0o777).toBe(0o664);
+  await expectClean(root);
+});
+
 test("updates a symlinked Markdown target without replacing the link", async () => {
   const { root, environment, entry } = await store();
   const target = join(root, "history.md");
