@@ -25,6 +25,7 @@ Usage:
   papercuts [options] <message...>
   papercuts add [options] <message...>
   papercuts list [list options]
+  papercuts search <terms...> [list options]
   papercuts top [tag|about|project|agent|model] [list options]
   papercuts show <id> [--json]
   papercuts resolve <id> [--note <text>] [--file <path>... | --global-only]
@@ -57,8 +58,10 @@ List options:
 
 Entries go to PAPERCUTS.md at the enclosing Git root (or the current directory
 outside a Git project) and are mirrored to ~/.papercuts/global.jsonl, which
-\`list\`, \`top\`, \`show\`, \`resolve\`, and \`bump\` read. Map a subject to the repo that owns
-it in ~/.papercuts/subjects.json ({"fleet": "/path/to/fleet"}) and --about also
+\`list\`, \`search\`, \`top\`, \`show\`, \`resolve\`, and \`bump\` read. \`search\` keeps
+entries whose message, subject, tags, or directory contain every term
+(case-insensitive). Map a subject to the repo that owns it in
+~/.papercuts/subjects.json ({"fleet": "/path/to/fleet"}) and --about also
 files the entry there. \`resolve\` and \`bump\` annotate every known Markdown copy
 (the original log and the subject log); \`check\` reports copies that drifted. PAPERCUTS_AGENT, PAPERCUTS_MODEL_ID, PAPERCUTS_FILE, and
 PAPERCUTS_GLOBAL_FILE (set to "off" to disable the mirror) override defaults.`;
@@ -68,7 +71,7 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-type Command = "add" | "path" | "list" | "top" | "show" | "resolve" | "bump" | "check" | "tags" | "help";
+type Command = "add" | "path" | "list" | "search" | "top" | "show" | "resolve" | "bump" | "check" | "tags" | "help";
 type StatusFilter = "open" | "resolved" | "any";
 
 interface ParsedArgs {
@@ -91,7 +94,7 @@ interface ParsedArgs {
   positionals: string[];
 }
 
-const COMMANDS = new Set(["add", "path", "list", "top", "show", "resolve", "bump", "check", "tags", "help"]);
+const COMMANDS = new Set(["add", "path", "list", "search", "top", "show", "resolve", "bump", "check", "tags", "help"]);
 
 function parseArgs(argv: string[]): ParsedArgs {
   const args = [...argv];
@@ -212,6 +215,10 @@ function matchesFilters(entry: Papercut, parsed: ParsedArgs, projectRoot: string
     if (!wanted.every((tag) => owned.includes(tag))) return false;
   }
   if (since && new Date(entry.timestamp) < since) return false;
+  if (parsed.command === "search") {
+    const haystack = [entry.message, entry.about ?? "", ...entry.tags, entry.directory].join("\n").toLowerCase();
+    if (!parsed.positionals.every((term) => haystack.includes(term.toLowerCase()))) return false;
+  }
   return true;
 }
 
@@ -251,7 +258,8 @@ async function runList(parsed: ParsedArgs): Promise<void> {
   }
   if (!shown.length) {
     const scope = parsed.all ? "" : " for this project (try --all)";
-    console.log(`No ${parsed.status === "resolved" ? "resolved" : "open"} papercuts${scope}.`);
+    const terms = parsed.command === "search" ? ` matching "${parsed.positionals.join(" ")}"` : "";
+    console.log(`No ${parsed.status === "resolved" ? "resolved" : "open"} papercuts${terms}${scope}.`);
     return;
   }
   for (const entry of shown) console.log(describe(entry));
@@ -439,6 +447,10 @@ async function main(): Promise<void> {
       console.log(resolveLogFile(process.cwd(), parsed.file));
       return;
     case "list":
+      await runList(parsed);
+      return;
+    case "search":
+      if (!parsed.positionals.length) fail("search requires at least one term");
       await runList(parsed);
       return;
     case "top":

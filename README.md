@@ -75,6 +75,7 @@ papercuts list                 # this project's OPEN papercuts, oldest → newes
 papercuts list --all --json    # every project, machine-readable
 papercuts list -t flaky-command --since 2026-07-01
 papercuts list -b fleet --all  # everything logged about one tool
+papercuts search blendkit --all --any-status  # entries mentioning a word, anywhere
 papercuts top about --all      # what recurs most, by subject
 papercuts top tag --all -n 10
 papercuts tags                 # canonical vocabulary + what's in use

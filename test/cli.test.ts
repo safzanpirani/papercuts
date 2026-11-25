@@ -60,3 +60,40 @@ test("show prints an entry instead of logging `show <id>` as a new papercut", as
   expect(await readFile(environment.PAPERCUTS_FILE, "utf8")).toBe(markdown);
   expect(await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8")).toBe(mirror);
 });
+
+test("search filters entries by text instead of logging `search <terms>` as a new papercut", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
+  directories.push(root);
+  const environment = {
+    HOME: root,
+    PAPERCUTS_FILE: join(root, "PAPERCUTS.md"),
+    PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"),
+    PAPERCUTS_AGENT: "test-agent",
+    PAPERCUTS_MODEL_ID: "test-model",
+  };
+
+  const blend = await run(root, environment, "--json", "-b", "blendkit", "Export dropped the UV map.");
+  const fleet = await run(root, environment, "--json", "fleet cp rejected a second source file.");
+  const { id: blendId } = JSON.parse(blend.stdout) as { id: string };
+  const { id: fleetId } = JSON.parse(fleet.stdout) as { id: string };
+  const markdown = await readFile(environment.PAPERCUTS_FILE, "utf8");
+  const mirror = await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8");
+
+  const bySubject = await run(root, environment, "search", "BlendKit", "--all");
+  expect(bySubject.code).toBe(0);
+  expect(bySubject.stdout).toContain(blendId);
+  expect(bySubject.stdout).not.toContain(fleetId);
+
+  const byMessage = await run(root, environment, "search", "fleet", "SOURCE", "--json", "--all");
+  expect((JSON.parse(byMessage.stdout) as { id: string }[]).map((entry) => entry.id)).toEqual([fleetId]);
+
+  const none = await run(root, environment, "search", "fleet", "uv", "--all");
+  expect(none.stdout).toContain('No open papercuts matching "fleet uv".');
+
+  const empty = await run(root, environment, "search");
+  expect(empty.code).toBe(1);
+  expect(empty.stderr).toContain("search requires at least one term");
+
+  expect(await readFile(environment.PAPERCUTS_FILE, "utf8")).toBe(markdown);
+  expect(await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8")).toBe(mirror);
+});
