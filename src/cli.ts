@@ -119,6 +119,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     const arg = args[index]!;
     if (positionalOnly) {
       message.push(arg);
+      parsed.positionals.push(arg);
       continue;
     }
     if (arg === "--") {

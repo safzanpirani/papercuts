@@ -72,7 +72,7 @@ test("search filters entries by text instead of logging `search <terms>` as a ne
     PAPERCUTS_MODEL_ID: "test-model",
   };
 
-  const blend = await run(root, environment, "--json", "-b", "blendkit", "Export dropped the UV map.");
+  const blend = await run(root, environment, "--json", "-b", "blendkit", "Export --apply-uv dropped the UV map.");
   const fleet = await run(root, environment, "--json", "fleet cp rejected a second source file.");
   const { id: blendId } = JSON.parse(blend.stdout) as { id: string };
   const { id: fleetId } = JSON.parse(fleet.stdout) as { id: string };
@@ -89,6 +89,12 @@ test("search filters entries by text instead of logging `search <terms>` as a ne
 
   const none = await run(root, environment, "search", "fleet", "uv", "--all");
   expect(none.stdout).toContain('No open papercuts matching "fleet uv".');
+
+  const literal = await run(root, environment, "search", "--all", "--", "--APPLY-UV");
+  expect(literal.code).toBe(0);
+  expect(literal.stdout).toContain(blendId);
+  const afterSeparator = await run(root, environment, "search", "fleet", "--all", "--", "uv");
+  expect(afterSeparator.stdout).toContain('No open papercuts matching "fleet uv".');
 
   const empty = await run(root, environment, "search");
   expect(empty.code).toBe(1);
