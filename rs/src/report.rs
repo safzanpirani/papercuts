@@ -1,46 +1,7 @@
 //! Read-side commands: project scope, filters, ranking, and stable JSON/text views.
 use super::*;
 use crate::core::{TAGS, about, hits, key, number, tag, tags};
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
-fn millis(s: &str) -> Option<i64> {
-    if let Ok(t) = DateTime::parse_from_rfc3339(s).or_else(|_| DateTime::parse_from_rfc2822(s)) {
-        return Some(t.timestamp_millis());
-    }
-    for f in [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M:%S%.f",
-    ] {
-        if let Ok(t) = NaiveDateTime::parse_from_str(s, f) {
-            return Local
-                .from_local_datetime(&t)
-                .earliest()
-                .map(|t| t.timestamp_millis());
-        }
-    }
-    let full = if s.len() == 4 {
-        format!("{s}-01-01")
-    } else if s.len() == 7 {
-        format!("{s}-01")
-    } else {
-        s.into()
-    };
-    if let Ok(d) = NaiveDate::parse_from_str(&full, "%Y-%m-%d") {
-        return Some(d.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis());
-    }
-    for f in ["%m/%d/%Y", "%Y/%m/%d", "%b %e, %Y", "%B %e, %Y"] {
-        if let Ok(d) = NaiveDate::parse_from_str(s, f) {
-            return Some(
-                Local
-                    .from_local_datetime(&d.and_hms_opt(0, 0, 0)?)
-                    .earliest()?
-                    .with_timezone(&Utc)
-                    .timestamp_millis(),
-            );
-        }
-    }
-    None
-}
+use crate::date::millis;
 pub fn select(o: &Options, cwd: &Path, mut rows: Vec<Json>, any: bool) -> Result<Vec<Json>> {
     let since = o
         .since

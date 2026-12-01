@@ -15,6 +15,7 @@ macro_rules! re {
     }};
 }
 mod core;
+mod date;
 mod identity;
 mod lifecycle;
 mod report;
