@@ -10,4 +10,5 @@ for target in aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-lin
         *) mbx zigbuild --release --locked --target "$target"; ext= ;;
     esac
     cp "target/$target/release/papercuts$ext" "$out/$target/"
+    cp LICENSE-UNICODE "$out/$target/"
 done

@@ -1,6 +1,6 @@
 //! Markdown sections and lifecycle updates: discover, lock, re-read, publish JSON last.
 use super::*;
-use crate::core::{entries, find, global, hits, key, number, subject};
+use crate::core::{entries, global, hits, key, number, subject};
 use std::collections::HashMap;
 fn names(e: &Json) -> Vec<PathBuf> {
     let mut p = vec![];
@@ -78,6 +78,84 @@ fn destinations(req: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>> {
     }
     Ok(out)
 }
+// Keep every other record, including torn lines and JS-only escapes, byte-for-byte.
+// A lossy ID probe is used *only* to reject edits to unsupported records.
+fn target(path: &Path, prefix: &str) -> Result<(Vec<u8>, std::ops::Range<usize>, Json)> {
+    let data = match fs::read(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(e.into()),
+    };
+    let mut hits = vec![];
+    let mut at = 0;
+    for line in data.split_inclusive(|c| *c == b'\n') {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        if let Some(row) = crate::core::decode_record(body) {
+            if key(&row, "id").starts_with(prefix) {
+                hits.push((at..at + body.len(), row));
+            }
+        } else if body.contains(&b'\\') {
+            let normalized = lossy_surrogates(&String::from_utf8_lossy(body));
+            if let Some(row) = crate::core::decode_record(normalized.as_bytes())
+                && key(&row, "id").starts_with(prefix)
+            {
+                return Err(format!(
+                    "cannot update papercut {}: unsupported JSON string; mirror unchanged",
+                    key(&row, "id")
+                )
+                .into());
+            }
+        }
+        at += line.len();
+    }
+    if hits.len() > 1 {
+        return Err(format!(
+            "ID {prefix} is ambiguous ({})",
+            hits.iter()
+                .map(|(_, e)| key(e, "id"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
+    }
+    let (range, row) = hits
+        .pop()
+        .ok_or_else(|| format!("no papercut with ID {prefix}"))?;
+    Ok((data, range, row))
+}
+fn lossy_surrogates(s: &str) -> String {
+    fn unit(s: &str) -> Option<u16> {
+        u16::from_str_radix(s.strip_prefix("\\u")?.get(..4)?, 16).ok()
+    }
+    let mut rest = s;
+    let mut out = String::new();
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if rest.starts_with("\\\\") {
+            out.push_str("\\\\");
+            rest = &rest[2..];
+            continue;
+        }
+        if let Some(u) = unit(rest)
+            && (0xd800..=0xdfff).contains(&u)
+        {
+            if u < 0xdc00 && unit(&rest[6..]).is_some_and(|v| (0xdc00..=0xdfff).contains(&v)) {
+                out.push_str(&rest[..12]);
+                rest = &rest[12..];
+            } else {
+                out.push('�');
+                rest = &rest[6..];
+            }
+        } else {
+            out.push('\\');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
 pub fn update(id: &str, o: &Options) -> Result<Json> {
     if o.global_only && !o.files.is_empty() {
         return Err("--global-only and --file cannot be combined".into());
@@ -92,8 +170,8 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
     };
     let time = now();
     loop {
-        let snap = entries()?;
-        let files = destinations(&get_paths(&snap[find(&snap, id)?]))?;
+        let (_, _, snapshot) = target(&mirror, id)?;
+        let files = destinations(&get_paths(&snapshot))?;
         let g = store::canonical(&mirror)?;
         if files.iter().any(|(p, _)| p == &g) {
             return Err("global mirror cannot also be a Markdown log".into());
@@ -101,9 +179,8 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
         let mut paths = vec![g];
         paths.extend(files.iter().map(|(p, _)| p.clone()));
         let result = store::with(&paths, || {
-            let mut rows = entries()?;
-            let i = find(&rows, id)?;
-            let e = &mut rows[i];
+            let (mut data, range, mut entry) = target(&mirror, id)?;
+            let e = &mut entry;
             let fresh = destinations(&get_paths(e))?;
             if fresh.len() != files.len()
                 || fresh
@@ -145,11 +222,7 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
                 }
             }
             let result = json!({"entry":e,"annotated":annotated,"missed":missed});
-            let mut data = String::new();
-            use std::fmt::Write;
-            for r in &rows {
-                writeln!(data, "{r}")?
-            }
+            data.splice(range, serde_json::to_vec(e)?);
             let mut published = 0;
             let write = (|| -> Result<()> {
                 for (p, _, after) in &changes {
@@ -253,7 +326,7 @@ pub fn check(o: &Options, rows: &[Json]) -> Result<Vec<Json>> {
                     let Some(b) = bullet(current) else {
                         return Ok(false);
                     };
-                    store::atomic(&p, &annotate(&latest, at, &b))?;
+                    store::atomic(&p, annotate(&latest, at, &b))?;
                     Ok(true)
                 })?;
                 if fixed {

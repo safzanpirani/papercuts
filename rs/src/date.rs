@@ -61,7 +61,7 @@ fn year(y: u32) -> Option<i32> {
     .ok()
 }
 pub fn millis(raw: &str) -> Option<i64> {
-    let s = raw.trim();
+    let s = raw;
     if let Ok(date) = DateTime::parse_from_rfc3339(s) {
         if date.timestamp_subsec_nanos() < 1_000_000_000 {
             return Some(date.timestamp_millis());
@@ -94,6 +94,12 @@ pub fn millis(raw: &str) -> Option<i64> {
             offset(c.get(1).map_or("", |m| m.as_str()))?
         });
         s = s[..c.get(0)?.start()].trim_end()
+    } else if let Some(c) =
+        re!(r"[0-9]:[0-9]{2}(?::[0-9]{2})?([+-][0-9]{1,2}(?::?[0-9]{2})?)$").captures(s)
+    {
+        let z = c.get(1)?;
+        zone = Some(offset(z.as_str())?);
+        s = &s[..z.start()];
     }
     if let Some(c) =
         re!(r"(?i)\s+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?\s*(am|pm)?$")

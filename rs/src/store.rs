@@ -3,7 +3,7 @@ use super::{Result, absolute};
 use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -28,6 +28,11 @@ fn token() -> String {
     )
 }
 pub fn canonical(p: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        return canonical_windows(p, 0);
+    }
+    #[cfg(not(windows))]
     match p.canonicalize() {
         Ok(p) => Ok(normal(p)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -35,6 +40,34 @@ pub fn canonical(p: &Path) -> io::Result<PathBuf> {
             Ok(canonical(parent)?.join(
                 p.file_name()
                     .ok_or_else(|| io::Error::other("empty path"))?,
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+// A file handle can already point into NTFS $Extend/$Deleted after another writer
+// replaced the named log. Resolve the parent directory and the actual symlinks only.
+#[cfg(windows)]
+fn canonical_windows(p: &Path, depth: u8) -> io::Result<PathBuf> {
+    let parent = p.parent();
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => {
+            if depth >= 40 {
+                return Err(io::Error::other("too many symbolic links"));
+            }
+            let to = normal(fs::read_link(p)?);
+            canonical_windows(&parent.unwrap_or(p).join(to), depth + 1)
+        }
+        Ok(m) if m.is_dir() => p.canonicalize().map(normal),
+        Ok(_) => Ok(canonical_windows(
+            parent.ok_or_else(|| io::Error::other("missing parent"))?,
+            depth,
+        )?
+        .join(p.file_name().unwrap())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(canonical_windows(parent.ok_or(e)?, depth)?.join(
+                p.file_name()
+                    .ok_or_else(|| io::Error::other("missing name"))?,
             ))
         }
         Err(e) => Err(e),
@@ -139,19 +172,48 @@ fn lock(p: &Path) -> Result<Lock> {
                 if matches!(
                     e.kind(),
                     io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
-                ) || (cfg!(windows)
-                    && e.kind() == io::ErrorKind::PermissionDenied
-                    && dir.is_dir()) =>
+                ) || (cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied) =>
             {
                 if Instant::now() >= until {
                     return Err(
                         format!("timed out waiting for papercuts lock: {}", dir.display()).into(),
                     );
                 }
-                recover(&dir)?;
+                #[cfg(windows)]
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    match fs::metadata(&dir) {
+                        Ok(m) if m.is_dir() => {}
+                        Err(m)
+                            if matches!(
+                                m.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                            ) =>
+                        {
+                            thread::sleep(Duration::from_millis(15));
+                            continue;
+                        }
+                        _ => return Err(format!("cannot acquire {}: {e}", dir.display()).into()),
+                    }
+                }
+                if let Err(e) = recover(&dir) {
+                    // Windows marks a directory delete-pending before it disappears; readdir and stat may both deny access during that window.
+                    if !(cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied) {
+                        return Err(format!("recovering {}: {e}", dir.display()).into());
+                    }
+                }
                 #[cfg(windows)]
                 {
-                    let _ = fs::remove_dir(&dir);
+                    if let Err(e) = fs::remove_dir(&dir)
+                        && !matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::DirectoryNotEmpty
+                                | io::ErrorKind::AlreadyExists
+                                | io::ErrorKind::PermissionDenied
+                        )
+                    {
+                        return Err(e.into());
+                    }
                 }
                 thread::sleep(Duration::from_millis(15));
             }
@@ -173,7 +235,7 @@ pub fn with<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Result<T> {
     let _held = paths.iter().map(|p| lock(p)).collect::<Result<Vec<_>>>()?;
     f()
 }
-pub fn atomic(p: &Path, data: &str) -> Result<()> {
+pub fn atomic(p: &Path, data: impl AsRef<[u8]>) -> Result<()> {
     let p = canonical(p)?;
     let mode = match fs::metadata(&p) {
         Ok(m) => Some(m.permissions()),
@@ -194,7 +256,7 @@ pub fn atomic(p: &Path, data: &str) -> Result<()> {
         if let Some(m) = mode {
             file.set_permissions(m)?
         }
-        file.write_all(data.as_bytes())?;
+        file.write_all(data.as_ref())?;
         drop(file);
         fs::rename(&tmp, &p)
     })();
@@ -212,7 +274,19 @@ pub fn read(p: &Path) -> io::Result<Option<String>> {
 }
 pub fn append(p: &Path, text: &str, markdown: bool) -> Result<()> {
     fs::create_dir_all(p.parent().unwrap())?;
-    let mut f = OpenOptions::new().create(true).append(true).open(p)?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(!markdown)
+        .open(p)?;
+    if !markdown && f.metadata()?.len() != 0 {
+        let mut last = [0];
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            f.write_all(b"\n")?;
+        }
+    }
     if markdown && f.metadata()?.len() == 0 {
         f.write_all(b"# PAPERCUTS\n\nSmall, non-blocking frictions encountered by agents while working. Review this file periodically and sand them down.\n\n")?;
     }

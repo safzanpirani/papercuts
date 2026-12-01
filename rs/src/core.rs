@@ -104,32 +104,30 @@ pub fn global() -> Option<PathBuf> {
         None => Some(home().join(".papercuts/global.jsonl")),
     }
 }
+pub fn decode_record(line: &[u8]) -> Option<Json> {
+    let mut row: Json = serde_json::from_slice(line).ok()?;
+    let (t, m) = (row["timestamp"].as_str()?, row["message"].as_str()?);
+    if row["id"].is_null() {
+        row["id"] = json!(id(t, m))
+    }
+    if !row["tags"].is_array() {
+        row["tags"] = json!([])
+    }
+    if row["status"] != "resolved" {
+        row["status"] = json!("open")
+    }
+    if row["occurrences"].as_f64().is_none_or(|n| n <= 0.) {
+        row["occurrences"] = json!(1)
+    }
+    Some(row)
+}
 pub fn entries() -> Result<Vec<Json>> {
     let Some(p) = global() else { return Ok(vec![]) };
     let contents = store::read(&p)?.unwrap_or_default();
-    let mut rows = vec![];
-    for l in contents.lines() {
-        let Ok(mut row) = serde_json::from_str::<Json>(l) else {
-            continue;
-        };
-        let (Some(t), Some(m)) = (row["timestamp"].as_str(), row["message"].as_str()) else {
-            continue;
-        };
-        if row["id"].is_null() {
-            row["id"] = json!(id(t, m))
-        }
-        if !row["tags"].is_array() {
-            row["tags"] = json!([])
-        }
-        if row["status"] != "resolved" {
-            row["status"] = json!("open")
-        }
-        if row["occurrences"].as_f64().is_none_or(|n| n <= 0.) {
-            row["occurrences"] = json!(1)
-        }
-        rows.push(row)
-    }
-    Ok(rows)
+    Ok(contents
+        .lines()
+        .filter_map(|l| decode_record(l.as_bytes()))
+        .collect())
 }
 pub fn find(rows: &[Json], prefix: &str) -> Result<usize> {
     let mut found = rows

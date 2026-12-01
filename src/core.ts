@@ -1,4 +1,4 @@
-import { appendFile, mkdir, open, readdir, readFile, realpath, rename, rmdir, stat, unlink } from "node:fs/promises";
+import { appendFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink } from "node:fs/promises";
 import { existsSync, createReadStream } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -366,11 +366,17 @@ export async function readGlobalEntries(
 
   const entries: Papercut[] = [];
   for (const line of content.split("\n")) {
-    if (!line.trim()) continue;
+    const entry = parseGlobalEntry(line);
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+function parseGlobalEntry(line: string): Papercut | undefined {
     try {
       const record = JSON.parse(line) as Partial<Papercut>;
-      if (typeof record.timestamp !== "string" || typeof record.message !== "string") continue;
-      entries.push({
+      if (typeof record.timestamp !== "string" || typeof record.message !== "string") return;
+      return {
         ...(record as Papercut),
         // Entries written before the lifecycle fields existed get their ID
         // derived on read, so old logs need no migration.
@@ -378,12 +384,8 @@ export async function readGlobalEntries(
         tags: Array.isArray(record.tags) ? record.tags : [],
         status: record.status === "resolved" ? "resolved" : "open",
         occurrences: typeof record.occurrences === "number" && record.occurrences > 0 ? record.occurrences : 1,
-      });
-    } catch {
-      // Skip a torn line from a concurrent write.
-    }
-  }
-  return entries;
+      };
+    } catch { return undefined; }
 }
 
 /** Remove only the unique marker of a dead owner. Competing reclaimers cannot
@@ -433,9 +435,23 @@ async function withFileLock<T>(file: string, run: () => Promise<T>): Promise<T> 
         break;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+        const windowsCollision = process.platform === "win32" && code === "EPERM";
+        if (windowsCollision) {
+          const existing = await stat(lock).catch((e: NodeJS.ErrnoException) => { if (e.code !== "ENOENT" && e.code !== "EPERM") throw e; });
+          if (!existing) {
+            if (performance.now() >= deadline) throw error;
+            await Bun.sleep(15); continue; // releasing / delete-pending
+          }
+          if (!existing.isDirectory()) throw error;
+        } else if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
         if (performance.now() >= deadline) throw new Error(`timed out waiting for papercuts lock: ${lock}`);
-        await recoverFileLock(lock);
+        await recoverFileLock(lock).catch((e: NodeJS.ErrnoException) => {
+          if (process.platform !== "win32" || e.code !== "EPERM") throw e;
+        });
+        // Windows cannot rename over an empty directory. rmdir never removes a live marker.
+        if (process.platform === "win32") await rmdir(lock).catch((e: NodeJS.ErrnoException) => {
+          if (!["ENOENT", "EEXIST", "ENOTEMPTY", "EPERM"].includes(e.code ?? "")) throw e;
+        });
         await Bun.sleep(10 + Math.random() * 20);
       }
     }
@@ -445,16 +461,28 @@ async function withFileLock<T>(file: string, run: () => Promise<T>): Promise<T> 
       if (error.code !== "ENOENT") throw error;
     });
     await rmdir(ownedDirectory).catch((error: NodeJS.ErrnoException) => {
-      // A contender may already have replaced our now-empty directory.
-      if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "EEXIST") throw error;
+      // A contender can now own this name, or NTFS may have it delete-pending.
+      // Our unique marker is already gone; never remove a successor or report a committed update as failed.
+      if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "EEXIST" &&
+          !(process.platform === "win32" && error.code === "EPERM" && ownedDirectory === lock)) throw error;
     });
   }
 }
 
 /** Existing symlinks and aliased parent directories share one lock identity. */
-async function destinationPath(file: string): Promise<string> {
+async function destinationPath(file: string, followed = 0): Promise<string> {
   const absolute = resolve(file);
   try {
+    if (process.platform === "win32") {
+      // A concurrent replacement can move a regular file's open handle to NTFS's
+      // $Extend/$Deleted tree. Only resolve a directory handle, never a mutable log's.
+      const info = await lstat(absolute);
+      if (info.isSymbolicLink()) {
+        if (followed >= 40) throw new Error(`too many symbolic links: ${file}`);
+        return destinationPath(resolve(dirname(absolute), await readlink(absolute)), followed + 1);
+      }
+      if (!info.isDirectory()) return join(await destinationPath(dirname(absolute), followed), basename(absolute));
+    }
     return await realpath(absolute);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -473,11 +501,11 @@ async function withFileLocks<T>(files: string[], run: () => Promise<T>): Promise
   return acquire(0);
 }
 
-async function atomicWrite(file: string, content: string): Promise<void> {
+async function atomicWrite(file: string, content: string | Buffer): Promise<void> {
   // Replacements must preserve the target and permissions of existing logs.
   let mode: number | undefined;
   try {
-    file = await realpath(file);
+    file = await destinationPath(file);
     mode = (await stat(file)).mode & 0o777;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -685,8 +713,21 @@ async function updateEntry(
   const globalFile = resolveGlobalFile(environment);
   if (!globalFile) throw new Error("global mirror is disabled; nothing to update");
   const readTarget = async () => {
-    const entries = await readGlobalEntries(environment);
-    return { entries, target: findPapercut(entries, id) };
+    const bytes = await readFile(globalFile).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== "ENOENT") throw e;
+      return Buffer.alloc(0);
+    });
+    const matches: Papercut[] = [];
+    let start = 0, end = 0;
+    for (let at = 0; at < bytes.length;) {
+      const lf = bytes.indexOf(10, at);
+      const next = lf < 0 ? bytes.length : lf;
+      const stop = next > at && bytes[next - 1] === 13 ? next - 1 : next;
+      const row = parseGlobalEntry(bytes.toString("utf8", at, stop));
+      if (row?.id.startsWith(id)) { matches.push(row); start = at; end = stop; }
+      at = next + 1;
+    }
+    return { bytes, start, end, target: findPapercut(matches, id) };
   };
   while (true) {
     // Discover destinations, then re-read lifecycle state under the full lock set.
@@ -697,7 +738,7 @@ async function updateEntry(
     const globalPath = await destinationPath(globalFile);
     if (files.includes(globalPath)) throw new Error("global mirror cannot also be a Markdown log");
     const result = await withFileLocks([globalPath, ...files], async () => {
-      const { entries, target } = await readTarget();
+      const { bytes, start, end, target } = await readTarget();
       const currentRequested = options.files ?? await markdownCopies(target, environment);
       const currentFiles = [...new Set(await Promise.all(currentRequested.map(destinationPath)))];
       // Replacements or changed subject mappings must not acquire locks out of order.
@@ -723,7 +764,7 @@ async function updateEntry(
           await atomicWrite(change.file, change.after);
           published.push(change);
         }
-        await atomicWrite(globalFile, globalContent(entries.map((existing) => existing.id === target.id ? entry : existing)));
+        await atomicWrite(globalFile, Buffer.concat([bytes.subarray(0,start), Buffer.from(JSON.stringify(entry)), bytes.subarray(end)]));
       } catch (error) {
         const failures: unknown[] = [error];
         for (const change of published.reverse()) {
@@ -1019,7 +1060,13 @@ export async function recordPapercut(options: {
         file: globalPath,
         write: async () => {
           await mkdir(dirname(globalPath), { recursive: true });
-          await appendFile(globalPath, `${JSON.stringify(entry)}\n`, "utf8");
+          const handle = await open(globalPath, "a+");
+          try {
+            const {size} = await handle.stat();
+            const last = Buffer.alloc(1);
+            if (size) await handle.read(last,0,1,size-1);
+            await handle.writeFile(`${size && last[0] !== 10 ? "\n" : ""}${JSON.stringify(entry)}\n`);
+          } finally { await handle.close(); }
         },
       });
     }

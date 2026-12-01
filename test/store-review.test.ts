@@ -1,0 +1,174 @@
+// Exercise both real writers against the same on-disk protocol, including on Windows.
+import { test, expect } from "bun:test";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  rmdirSync,
+  existsSync,
+  watch,
+  readdirSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const native = process.env.PAPERCUTS_BIN;
+const old = process.env.PAPERCUTS_REFERENCE
+  ? [process.execPath, process.env.PAPERCUTS_REFERENCE]
+  : [process.execPath, join(import.meta.dir, "../src/cli.ts")];
+const paired = test.skipIf(!native);
+const writers = () => [old, [native!]];
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), "pc-store-"));
+  const mirror = join(root, "mirror.jsonl");
+  return {
+    root,
+    mirror,
+    env: {
+      ...process.env,
+      HOME: root,
+      PAPERCUTS_GLOBAL_FILE: mirror,
+      PAPERCUTS_FILE: join(root, "log.md"),
+      PAPERCUTS_AGENT: "test",
+      PAPERCUTS_MODEL_ID: "native-parity",
+    },
+  };
+}
+paired(
+  "lifecycle edits only the matching bytes; an unsupported target fails without writing",
+  () => {
+    const f = setup();
+    try {
+      const unusual =
+        ' {"id":"face01","timestamp":"2020-01-01","message":"ok","unknown":"\\ud800"}  \r\n';
+      const target =
+        '{"id":"beef01","timestamp":"2020-01-01","message":"another"}';
+      for (const w of writers()) {
+        const raw = unusual + "bad line\r\n" + target + "\n";
+        writeFileSync(f.mirror, raw);
+        const r = Bun.spawnSync([...w, "bump", "beef", "--global-only"], {
+          env: f.env,
+        });
+        expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]);
+        const after = readFileSync(f.mirror, "utf8");
+        expect(after.startsWith(unusual + "bad line\r\n")).toBe(true);
+        expect(JSON.parse(after.split("\n")[2]!).occurrences).toBe(2);
+        if (w[0] === native) {
+          const bad = Bun.spawnSync([...w, "bump", "face", "--global-only"], {
+            env: f.env,
+          });
+          expect(bad.exitCode).toBe(1);
+          expect(bad.stderr.toString()).toContain("unsupported JSON");
+          expect(readFileSync(f.mirror, "utf8")).toBe(after);
+        }
+      }
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  },
+);
+paired("unterminated mirror records do not swallow the following entry", () => {
+  const f = setup();
+  try {
+    for (const w of writers()) {
+      for (const tail of [
+        '{"id":"old","timestamp":"x","message":"y"}',
+        '{"incomplete":',
+      ]) {
+        writeFileSync(f.mirror, tail);
+        const r = Bun.spawnSync([...w, "add", "--json", "after boundary"], {
+          env: f.env,
+        });
+        expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]);
+        const [first, second] = readFileSync(f.mirror, "utf8").split("\n");
+        expect(first).toBe(tail);
+        expect(JSON.parse(second!).id).toBe(JSON.parse(r.stdout.toString()).id);
+      }
+    }
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+paired(
+  "both writers wait behind a live owner, recover empty/dead locks, and serialize mixed bumps",
+  async () => {
+    const f = setup();
+    try {
+      const row = { id: "abc123", message: "x", timestamp: "2020-01-01" };
+      writeFileSync(f.mirror, JSON.stringify(row) + "\n");
+      const lock = f.mirror + ".lock";
+      const opts = {
+        env: f.env,
+        stdout: "pipe" as const,
+        stderr: "pipe" as const,
+      };
+      const args = ["bump", "abc", "--global-only", "--json"];
+      let count = 1;
+      for (const w of writers()) {
+        const marker = join(
+          lock,
+          `owner-${process.pid}-00000000-0000-4000-a000-000000000000`,
+        );
+        mkdirSync(marker, { recursive: true });
+        const pending = Promise.withResolvers<void>();
+        const watcher = watch(f.root, () => {
+          if (
+            readdirSync(f.root).some((s) =>
+              s.startsWith("mirror.jsonl.lock.tmp-"),
+            )
+          )
+            pending.resolve();
+        });
+        const child = Bun.spawn([...w, ...args], opts);
+        try {
+          await Promise.race([
+            pending.promise,
+            child.exited.then(() => {
+              throw Error("writer exited before lock acquisition");
+            }),
+          ]);
+        } finally {
+          watcher.close();
+        }
+        expect(child.exitCode).toBeNull();
+        expect(existsSync(marker)).toBe(true);
+        rmdirSync(marker);
+        const [code, err, out] = await Promise.all([
+          child.exited,
+          child.stderr.text(),
+          child.stdout.text(),
+        ]);
+        expect([code, err]).toEqual([0, ""]);
+        expect(JSON.parse(out).entry.occurrences).toBe(++count);
+        for (const state of ["empty", "dead"]) {
+          mkdirSync(lock);
+          if (state === "dead")
+            mkdirSync(
+              join(
+                lock,
+                "owner-2147483647-00000000-0000-4000-a000-000000000000",
+              ),
+            );
+          const r = Bun.spawnSync([...w, ...args], { env: f.env });
+          expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]);
+          expect(JSON.parse(r.stdout.toString()).entry.occurrences).toBe(
+            ++count,
+          );
+          expect(existsSync(lock)).toBe(false);
+        }
+      }
+      const ps = Array.from({ length: 12 }, (_, i) =>
+        Bun.spawn([...writers()[i % 2]!, ...args], opts),
+      );
+      for (const p of ps)
+        expect([await p.exited, await p.stderr.text()]).toEqual([0, ""]);
+      expect(JSON.parse(readFileSync(f.mirror, "utf8")).occurrences).toBe(
+        count + 12,
+      );
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  },
+  20000,
+);

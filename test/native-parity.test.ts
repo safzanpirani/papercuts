@@ -217,6 +217,7 @@ paired(
       const rows = readFileSync(f.global, "utf8")
         .trim()
         .split("\n")
+        .filter(l => l !== "broken") // A lifecycle update preserves the pre-existing torn record.
         .map((l) => JSON.parse(l));
       expect(rows[0].occurrences).toBe(19);
       for (const p of [f.md, f.copy]) {
