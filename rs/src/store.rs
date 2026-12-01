@@ -45,8 +45,7 @@ pub fn canonical(p: &Path) -> io::Result<PathBuf> {
         Err(e) => Err(e),
     }
 }
-// A file handle can already point into NTFS $Extend/$Deleted after another writer
-// replaced the named log. Resolve the parent directory and the actual symlinks only.
+// Existing files must use their on-disk name: an NTFS short name is not a separate lock.
 #[cfg(windows)]
 fn canonical_windows(p: &Path, depth: u8) -> io::Result<PathBuf> {
     let parent = p.parent();
@@ -59,16 +58,38 @@ fn canonical_windows(p: &Path, depth: u8) -> io::Result<PathBuf> {
             canonical_windows(&parent.unwrap_or(p).join(to), depth + 1)
         }
         Ok(m) if m.is_dir() => p.canonicalize().map(normal),
-        Ok(_) => Ok(canonical_windows(
-            parent.ok_or_else(|| io::Error::other("missing parent"))?,
-            depth,
-        )?
-        .join(p.file_name().unwrap())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Ok(canonical_windows(parent.ok_or(e)?, depth)?.join(
-                p.file_name()
-                    .ok_or_else(|| io::Error::other("missing name"))?,
+        Ok(_) => {
+            let parent = normal(
+                parent
+                    .ok_or_else(|| io::Error::other("missing parent"))?
+                    .canonicalize()?,
+            );
+            for _ in 0..3 {
+                let resolved = normal(p.canonicalize()?);
+                // A concurrent replacement can move the opened file into $Extend/$Deleted.
+                if resolved.parent() == Some(&parent) {
+                    return Ok(resolved);
+                }
+            }
+            Err(io::Error::other(
+                "destination moved during canonicalization",
             ))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let name = p
+                .file_name()
+                .ok_or_else(|| io::Error::other("missing name"))?;
+            if name
+                .as_encoded_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+            {
+                return Err(io::Error::other(format!(
+                    "unresolved short name: {}",
+                    p.display()
+                )));
+            }
+            Ok(canonical_windows(parent.ok_or(e)?, depth)?.join(name))
         }
         Err(e) => Err(e),
     }

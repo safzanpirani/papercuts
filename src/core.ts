@@ -1,5 +1,6 @@
 import { appendFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink } from "node:fs/promises";
-import { existsSync, createReadStream } from "node:fs";
+import { existsSync, createReadStream, realpath as fsRealpath } from "node:fs";
+import { promisify } from "node:util";
 import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -470,19 +471,26 @@ async function withFileLock<T>(file: string, run: () => Promise<T>): Promise<T> 
   }
 }
 
+const nativeRealpath = promisify(fsRealpath.native);
+
 /** Existing symlinks and aliased parent directories share one lock identity. */
 async function destinationPath(file: string, followed = 0): Promise<string> {
   const absolute = resolve(file);
   try {
     if (process.platform === "win32") {
-      // A concurrent replacement can move a regular file's open handle to NTFS's
-      // $Extend/$Deleted tree. Only resolve a directory handle, never a mutable log's.
       const info = await lstat(absolute);
       if (info.isSymbolicLink()) {
         if (followed >= 40) throw new Error(`too many symbolic links: ${file}`);
         return destinationPath(resolve(dirname(absolute), await readlink(absolute)), followed + 1);
       }
-      if (!info.isDirectory()) return join(await destinationPath(dirname(absolute), followed), basename(absolute));
+      if (info.isDirectory()) return nativeRealpath(absolute);
+      const parent = await nativeRealpath(dirname(absolute));
+      for (let i = 0; i < 3; i++) {
+        const resolved = await nativeRealpath(absolute);
+        // Ignore a replaced file's handle if NTFS has moved it into $Extend/$Deleted.
+        if (dirname(resolved) === parent) return resolved;
+      }
+      throw new Error(`destination moved during canonicalization: ${absolute}`);
     }
     const bytes = await realpath(absolute, {encoding: "buffer"});
     if (!isUtf8(bytes)) throw new Error(`cannot represent destination as UTF-8: ${absolute}`);
@@ -491,6 +499,9 @@ async function destinationPath(file: string, followed = 0): Promise<string> {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     const parent = dirname(absolute);
     if (parent === absolute) throw error;
+    if (process.platform === "win32" && /~[0-9]/.test(basename(absolute))) {
+      throw new Error(`unresolved short name: ${absolute}`);
+    }
     return join(await destinationPath(parent), basename(absolute));
   }
 }

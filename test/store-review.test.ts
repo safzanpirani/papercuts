@@ -12,7 +12,7 @@ import {
   readdirSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 const native = process.env.PAPERCUTS_BIN;
 const old = process.env.PAPERCUTS_REFERENCE
   ? [process.execPath, process.env.PAPERCUTS_REFERENCE]
@@ -96,16 +96,39 @@ paired(
     const f = setup();
     try {
       const row = { id: "abc123", message: "x", timestamp: "2020-01-01" };
-      writeFileSync(f.mirror, JSON.stringify(row) + "\n");
-      const lock = f.mirror + ".lock";
+      const mirror =
+        process.platform === "win32"
+          ? join(f.root, "VeryLongMirrorName.jsonl")
+          : f.mirror;
+      writeFileSync(mirror, JSON.stringify(row) + "\n");
+      const lock = mirror + ".lock";
       const opts = {
-        env: f.env,
+        env: { ...f.env, PAPERCUTS_GLOBAL_FILE: mirror },
         stdout: "pipe" as const,
         stderr: "pipe" as const,
       };
       const args = ["bump", "abc", "--global-only", "--json"];
       let count = 1;
       for (const w of writers()) {
+        let alias = mirror;
+        if (process.platform === "win32") {
+          const r = Bun.spawnSync(
+            [
+              "cmd.exe",
+              "/d",
+              "/c",
+              "for %I in (VeryLongMirrorName.jsonl) do @echo %~snxI",
+            ],
+            { cwd: f.root },
+          );
+          expect(r.exitCode).toBe(0);
+          const name = r.stdout.toString().trim();
+          expect(
+            name,
+            "this fixture requires an NTFS volume with 8.3 aliases enabled",
+          ).toMatch(/~[0-9]/);
+          alias = join(f.root, name);
+        }
         const marker = join(
           lock,
           `owner-${process.pid}-00000000-0000-4000-a000-000000000000`,
@@ -115,12 +138,15 @@ paired(
         const watcher = watch(f.root, () => {
           if (
             readdirSync(f.root).some((s) =>
-              s.startsWith("mirror.jsonl.lock.tmp-"),
+              s.startsWith(basename(lock) + ".tmp-"),
             )
           )
             pending.resolve();
         });
-        const child = Bun.spawn([...w, ...args], opts);
+        const child = Bun.spawn([...w, ...args], {
+          ...opts,
+          env: { ...opts.env, PAPERCUTS_GLOBAL_FILE: alias },
+        });
         try {
           await Promise.race([
             pending.promise,
@@ -150,7 +176,7 @@ paired(
                 "owner-2147483647-00000000-0000-4000-a000-000000000000",
               ),
             );
-          const r = Bun.spawnSync([...w, ...args], { env: f.env });
+          const r = Bun.spawnSync([...w, ...args], { env: opts.env });
           expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]);
           expect(JSON.parse(r.stdout.toString()).entry.occurrences).toBe(
             ++count,
@@ -163,7 +189,7 @@ paired(
       );
       for (const p of ps)
         expect([await p.exited, await p.stderr.text()]).toEqual([0, ""]);
-      expect(JSON.parse(readFileSync(f.mirror, "utf8")).occurrences).toBe(
+      expect(JSON.parse(readFileSync(mirror, "utf8")).occurrences).toBe(
         count + 12,
       );
     } finally {
@@ -267,6 +293,27 @@ test.skipIf(!native || process.platform !== "win32")(
         expect(r.stderr.toString()).toContain("unambiguous path spellings");
         expect(readFileSync(primary, "utf8")).toBe("primary");
         expect(readFileSync(mirror, "utf8")).toBe("{}\n");
+      }
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(!native || process.platform !== "win32")(
+  "unresolved short names fail before creating either destination",
+  () => {
+    const f = setup();
+    try {
+      const missing = join(f.root, "MIRROR~1.JSN");
+      for (const w of writers()) {
+        const r = Bun.spawnSync([...w, "add", "missing alias"], {
+          env: { ...f.env, PAPERCUTS_GLOBAL_FILE: missing },
+        });
+        expect(r.exitCode).toBe(1);
+        expect(r.stderr.toString()).toContain("unresolved short name");
+        expect(existsSync(missing)).toBe(false);
+        expect(existsSync(f.env.PAPERCUTS_FILE)).toBe(false);
       }
     } finally {
       rmSync(f.root, { recursive: true, force: true });

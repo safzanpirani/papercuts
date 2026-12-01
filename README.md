@@ -156,8 +156,9 @@ host. Older clients and external editors do not participate in this protocol.
 On Windows, update all Bun writers before running the native CLI alongside them.
 Both writers ignore case when ordering locks, but share one lock for different
 spellings only after verifying they identify the same directory entry and file.
-They reject ambiguous spellings before writing. Older Bun writers use a different
-lock order.
+Existing 8.3 aliases share the long name's lock. For a new destination, use the
+long name: both writers reject unresolved `~`-digit spellings before writing.
+Older Bun writers use a different lock order.
 
 Lifecycle updates publish Markdown before JSON and attempt rollback on ordinary
 write failures. A process kill can interrupt a multi-file update and leave
