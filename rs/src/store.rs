@@ -221,8 +221,7 @@ fn lock(p: &Path) -> Result<Lock> {
         }
     }
 }
-// Match the Bun writer's UTF-16 sort and Windows case-insensitive identity,
-// without changing the spelling used to open the original destination.
+// Match Bun's UTF-16 lock ordering. This sort key must never be used as a file identity.
 fn lock_key(p: &Path) -> Vec<u16> {
     #[cfg(windows)]
     {
@@ -233,27 +232,117 @@ fn lock_key(p: &Path) -> Vec<u16> {
         p.to_string_lossy().encode_utf16().collect()
     }
 }
-pub fn same_destination(a: &Path, b: &Path) -> bool {
+pub fn same_destination(a: &Path, b: &Path) -> io::Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
     #[cfg(windows)]
-    {
-        lock_key(a) == lock_key(b)
+    if lock_key(a) == lock_key(b) {
+        return verify_case_alias(a, b);
     }
-    #[cfg(not(windows))]
-    {
-        a == b
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn verify_case_alias(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default, PartialEq)]
+    struct FileId {
+        volume: u64,
+        id: [u8; 16],
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut std::ffi::c_void,
+            class: i32,
+            buffer: *mut std::ffi::c_void,
+            bytes: u32,
+        ) -> i32;
+    }
+    fn file_id(file: &fs::File) -> io::Result<FileId> {
+        let mut id = FileId::default();
+        // FileIdInfo (18) returns a volume serial number and a 128-bit file ID.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                18,
+                (&mut id as *mut FileId).cast(),
+                size_of::<FileId>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(id)
+    }
+    let ambiguous = || {
+        io::Error::other(format!(
+            "cannot establish a single destination for {} and {}; use unambiguous path spellings",
+            a.display(),
+            b.display()
+        ))
+    };
+    let parent = a.parent().ok_or_else(ambiguous)?;
+    if b.parent() != Some(parent) {
+        return Err(ambiguous());
+    }
+    let name = a
+        .file_name()
+        .ok_or_else(ambiguous)?
+        .to_string_lossy()
+        .to_lowercase();
+    let mut matching = 0;
+    for entry in fs::read_dir(parent)? {
+        if entry?.file_name().to_string_lossy().to_lowercase() == name {
+            matching += 1;
+        }
+    }
+    // Distinct entries in a case-sensitive directory can even be hard links:
+    // replacing one of them does not replace the other. Missing names are ambiguous too.
+    if matching != 1 {
+        return Err(ambiguous());
+    }
+    for _ in 0..3 {
+        let left = fs::File::open(a).map_err(|_| ambiguous())?;
+        let right = fs::File::open(b).map_err(|_| ambiguous())?;
+        let id = file_id(&left)?;
+        if id.id != [0; 16] && id == file_id(&right)? {
+            return Ok(true);
+        }
+        // A concurrent lifecycle update may have replaced the record between opens.
+    }
+    Err(ambiguous())
+}
+
+pub fn contains_destination<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    p: &Path,
+) -> io::Result<bool> {
+    for path in paths {
+        if same_destination(path, p)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 pub fn with<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut paths = paths
         .iter()
         .map(|p| canonical(&absolute(p)).map(|p| (lock_key(&p), p)))
         .collect::<io::Result<Vec<_>>>()?;
-    paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    paths.dedup_by(|a, b| a.0 == b.0);
-    let _held = paths
-        .iter()
-        .map(|(_, p)| lock(p))
-        .collect::<Result<Vec<_>>>()?;
+    paths.sort_unstable_by(|(ka, a), (kb, b)| ka.cmp(kb).then_with(|| a.cmp(b)));
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for (_, path) in paths {
+        if let Some(last) = unique.last()
+            && same_destination(last, &path)?
+        {
+            continue;
+        }
+        unique.push(path);
+    }
+    let _held = unique.iter().map(|p| lock(p)).collect::<Result<Vec<_>>>()?;
     f()
 }
 pub fn atomic(p: &Path, data: impl AsRef<[u8]>) -> Result<()> {
@@ -313,4 +402,32 @@ pub fn append(p: &Path, text: &str, markdown: bool) -> Result<()> {
     }
     f.write_all(text.as_bytes())?;
     Ok(())
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use super::*;
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    #[test]
+    fn locks_distinct_non_utf8_targets_despite_equal_sort_keys() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("papercuts-raw-{}", token()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let first = root.join(std::ffi::OsStr::from_bytes(b"log-\xfe"));
+            let second = root.join(std::ffi::OsStr::from_bytes(b"log-\xff"));
+            fs::write(&first, [])?;
+            fs::write(&second, [])?;
+            let paths = [root.join("one"), root.join("two")];
+            symlink(&first, &paths[0])?;
+            symlink(&second, &paths[1])?;
+            assert_eq!(lock_key(&first), lock_key(&second));
+            with(&paths, || {
+                assert!(suffix(&first, ".lock").is_dir());
+                assert!(suffix(&second, ".lock").is_dir());
+                Ok(())
+            })
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
 }

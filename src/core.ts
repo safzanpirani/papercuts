@@ -1,5 +1,6 @@
 import { appendFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink } from "node:fs/promises";
 import { existsSync, createReadStream } from "node:fs";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { homedir } from "node:os";
@@ -483,7 +484,9 @@ async function destinationPath(file: string, followed = 0): Promise<string> {
       }
       if (!info.isDirectory()) return join(await destinationPath(dirname(absolute), followed), basename(absolute));
     }
-    return await realpath(absolute);
+    const bytes = await realpath(absolute, {encoding: "buffer"});
+    if (!isUtf8(bytes)) throw new Error(`cannot represent destination as UTF-8: ${absolute}`);
+    return bytes.toString("utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     const parent = dirname(absolute);
@@ -492,17 +495,40 @@ async function destinationPath(file: string, followed = 0): Promise<string> {
   }
 }
 
-// Use the same UTF-16 sort keys as the native writer. Preserve the supplied
-// spelling for IO and reports; Windows aliases still share one lock and write.
+// Ordering is shared with the native writer; a case-folded sort key does not prove identity.
 function destinationKey(path: string): string { return process.platform === "win32" ? path.toLowerCase() : path; }
-function uniqueFiles(paths: string[]): Map<string,string> {
+async function sameDestination(a: string, b: string): Promise<boolean> {
+  if (a === b) return true;
+  if (process.platform !== "win32" || destinationKey(a) !== destinationKey(b)) return false;
+  const ambiguous = () => new Error(`cannot establish a single destination for ${a} and ${b}; use unambiguous path spellings`);
+  if (dirname(a) !== dirname(b)) throw ambiguous();
+  const name = basename(a).toLowerCase();
+  if ((await readdir(dirname(a))).filter(n => n.toLowerCase() === name).length !== 1) throw ambiguous();
+  for (let i=0; i<3; i++) {
+    const left=await open(a,"r");
+    try {
+      const right=await open(b,"r");
+      try {
+        const [x,y]=await Promise.all([left.stat({bigint:true}),right.stat({bigint:true})]);
+        if (x.ino !== 0n && x.dev === y.dev && x.ino === y.ino) return true;
+      } finally { await right.close(); }
+    } finally { await left.close(); }
+  }
+  throw ambiguous();
+}
+
+async function uniqueFiles(paths: string[]): Promise<Map<string,string>> {
   const files = new Map<string,string>();
-  for (const path of paths) { const key=destinationKey(path); if (!files.has(key)) files.set(key,path); }
+  for (const path of paths) {
+    const key=destinationKey(path), existing=files.get(key);
+    if (existing === undefined) files.set(key,path);
+    else await sameDestination(existing,path); // throws on an unverified collision
+  }
   return files;
 }
 /** Acquire every destination in the same order, regardless of its store role. */
 async function withFileLocks<T>(files: string[], run: () => Promise<T>): Promise<T> {
-  const byKey = uniqueFiles(await Promise.all(files.map(file => destinationPath(file))));
+  const byKey = await uniqueFiles(await Promise.all(files.map(file => destinationPath(file))));
   const unique = [...byKey.keys()].sort().map(k => byKey.get(k)!);
   const acquire = (index: number): Promise<T> => index === unique.length
     ? run()
@@ -743,16 +769,18 @@ async function updateEntry(
     const snapshot = await readTarget();
     const requested = options.files ?? await markdownCopies(snapshot.target, environment);
     const destinations = await Promise.all(requested.map(file => destinationPath(file)));
-    const byKey = uniqueFiles(destinations);
+    const byKey = await uniqueFiles(destinations);
     const files = [...byKey.values()];
     const globalPath = await destinationPath(globalFile);
-    if (byKey.has(destinationKey(globalPath))) throw new Error("global mirror cannot also be a Markdown log");
+    const collision=byKey.get(destinationKey(globalPath));
+    if (collision !== undefined && await sameDestination(collision,globalPath)) throw new Error("global mirror cannot also be a Markdown log");
     const result = await withFileLocks([globalPath, ...files], async () => {
       const { bytes, start, end, target } = await readTarget();
       const currentRequested = options.files ?? await markdownCopies(target, environment);
-      const currentFiles = uniqueFiles(await Promise.all(currentRequested.map(file => destinationPath(file))));
+      const currentFiles = await uniqueFiles(await Promise.all(currentRequested.map(file => destinationPath(file))));
       // Replacements or changed subject mappings must not acquire locks out of order.
-      if (currentFiles.size !== byKey.size || [...currentFiles.keys()].some(key => !byKey.has(key))) return undefined;
+      if (currentFiles.size !== byKey.size) return undefined;
+      for (const [key,path] of currentFiles) {const previous=byKey.get(key); if (previous===undefined || !await sameDestination(previous,path)) return undefined;}
       const { entry, bullets } = apply(target);
       const annotated: string[] = [];
       const missed: string[] = [];
@@ -1003,13 +1031,8 @@ export interface MirrorWrite {
  * with the global path because callers list it first. Independent mirrors start
  * together only after the primary log has succeeded. */
 export async function writeUniqueMirrors(mirrors: MirrorWrite[]): Promise<void> {
-  const seen = new Set<string>();
-  const unique = mirrors.filter((mirror) => {
-    const destination = destinationKey(resolve(mirror.file));
-    if (seen.has(destination)) return false;
-    seen.add(destination);
-    return true;
-  });
+  const files=await uniqueFiles(mirrors.map(m=>resolve(m.file)));
+  const unique=mirrors.filter(m=>files.delete(destinationKey(resolve(m.file))));
   // Wait for every writer before releasing the enclosing store lock on failure.
   const results = await Promise.allSettled(unique.map((mirror) => Promise.resolve().then(() => mirror.write())));
   const failure = results.find((result) => result.status === "rejected");
@@ -1055,17 +1078,20 @@ export async function recordPapercut(options: {
   const subjectPath = subjectFile ? await destinationPath(subjectFile) : undefined;
   const globalPath = globalFile ? await destinationPath(globalFile) : undefined;
   await withFileLocks([primary, ...(subjectPath ? [subjectPath] : []), ...(globalPath ? [globalPath] : [])], async () => {
+    const writeSubject=subjectPath !== undefined && !await sameDestination(primary,subjectPath);
+    const writeGlobal=globalPath !== undefined && !await sameDestination(primary,globalPath) &&
+      (subjectPath === undefined || !await sameDestination(subjectPath,globalPath));
     await appendMarkdownLogUnlocked(primary, text);
 
     const mirrors: MirrorWrite[] = [];
-    if (subjectPath && destinationKey(subjectPath) !== destinationKey(primary)) {
+    if (writeSubject && subjectPath) {
       mirrors.push({
         file: subjectPath,
         write: () => appendMarkdownLogUnlocked(subjectPath, text),
       });
     }
 
-    if (globalPath && destinationKey(globalPath) !== destinationKey(primary)) {
+    if (writeGlobal && globalPath) {
       mirrors.push({
         file: globalPath,
         write: async () => {

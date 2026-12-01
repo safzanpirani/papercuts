@@ -231,3 +231,45 @@ test.skipIf(!native || process.platform !== "win32")(
   },
   20000,
 );
+
+test.skipIf(!native || process.platform !== "win32")(
+  "distinct case-sensitive NTFS entries never silently collapse into one write",
+  () => {
+    const f = setup();
+    try {
+      const dir = join(f.root, "case-sensitive");
+      mkdirSync(dir);
+      const enabled = Bun.spawnSync([
+        "fsutil",
+        "file",
+        "setCaseSensitiveInfo",
+        dir,
+        "enable",
+      ]);
+      expect(
+        enabled.exitCode,
+        enabled.stdout.toString() + enabled.stderr.toString(),
+      ).toBe(0);
+      const primary = join(dir, "Log.md"),
+        mirror = join(dir, "log.md");
+      writeFileSync(primary, "primary");
+      writeFileSync(mirror, "{}\n");
+      expect(readdirSync(dir).sort()).toEqual(["Log.md", "log.md"]);
+      for (const cmd of writers()) {
+        const r = Bun.spawnSync([...cmd, "add", "conflicting destinations"], {
+          env: {
+            ...f.env,
+            PAPERCUTS_FILE: primary,
+            PAPERCUTS_GLOBAL_FILE: mirror,
+          },
+        });
+        expect(r.exitCode).toBe(1);
+        expect(r.stderr.toString()).toContain("unambiguous path spellings");
+        expect(readFileSync(primary, "utf8")).toBe("primary");
+        expect(readFileSync(mirror, "utf8")).toBe("{}\n");
+      }
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  },
+);

@@ -72,7 +72,7 @@ fn destinations(req: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>> {
     let mut out: Vec<(PathBuf, PathBuf)> = vec![];
     for p in req {
         let canon = store::canonical(p)?;
-        if !out.iter().any(|(k, _)| store::same_destination(k, &canon)) {
+        if !store::contains_destination(out.iter().map(|(k, _)| k), &canon)? {
             out.push((canon, p.clone()));
         }
     }
@@ -173,7 +173,7 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
         let (_, _, snapshot) = target(&mirror, id)?;
         let files = destinations(&get_paths(&snapshot))?;
         let g = store::canonical(&mirror)?;
-        if files.iter().any(|(p, _)| store::same_destination(p, &g)) {
+        if store::contains_destination(files.iter().map(|(p, _)| p), &g)? {
             return Err("global mirror cannot also be a Markdown log".into());
         }
         let mut paths = vec![g];
@@ -182,11 +182,12 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
             let (mut data, range, mut entry) = target(&mirror, id)?;
             let e = &mut entry;
             let fresh = destinations(&get_paths(e))?;
-            if fresh.len() != files.len()
-                || fresh
-                    .iter()
-                    .any(|(p, _)| !files.iter().any(|(q, _)| store::same_destination(p, q)))
-            {
+            for (p, _) in &fresh {
+                if !store::contains_destination(files.iter().map(|(q, _)| q), p)? {
+                    return Ok(None);
+                }
+            }
+            if fresh.len() != files.len() {
                 return Ok(None);
             }
             if o.verb == "resolve" {

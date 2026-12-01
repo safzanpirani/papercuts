@@ -154,8 +154,10 @@ locks after the owner exits. Waiters fail after ten seconds if the owner stays a
 they never evict a slow live writer. Locks require cooperating clients on the same
 host. Older clients and external editors do not participate in this protocol.
 On Windows, update all Bun writers before running the native CLI alongside them.
-Both must order and deduplicate lock paths without regard to case. Replacing only
-the native writer leaves older Bun processes using a different acquisition order.
+Both writers ignore case when ordering locks, but share one lock for different
+spellings only after verifying they identify the same directory entry and file.
+They reject ambiguous spellings before writing. Older Bun writers use a different
+lock order.
 
 Lifecycle updates publish Markdown before JSON and attempt rollback on ordinary
 write failures. A process kill can interrupt a multi-file update and leave

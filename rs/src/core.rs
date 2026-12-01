@@ -230,18 +230,22 @@ pub fn record(o: &Options, cwd: &Path, msg: &str, taglist: &[String]) -> Result<
     let mut paths = vec![primary.clone()];
     paths.extend(sub.iter().chain(mirror.iter()).cloned());
     store::with(&paths, || {
+        let write_sub = match &sub {
+            Some(p) if !store::same_destination(p, &primary)? => Some(p),
+            _ => None,
+        };
+        let write_mirror = match &mirror {
+            Some(p)
+                if !store::same_destination(p, &primary)?
+                    && !store::contains_destination(sub.iter(), p)? =>
+            {
+                Some(p)
+            }
+            _ => None,
+        };
         store::append(&primary, &text, true)?;
-        let s = sub
-            .as_ref()
-            .filter(|p| !store::same_destination(p, &primary))
-            .map_or(Ok(()), |p| store::append(p, &text, true));
-        let g = mirror
-            .as_ref()
-            .filter(|p| {
-                !store::same_destination(p, &primary)
-                    && !sub.as_ref().is_some_and(|s| store::same_destination(p, s))
-            })
-            .map_or(Ok(()), |p| store::append(p, &format!("{e}\n"), false));
+        let s = write_sub.map_or(Ok(()), |p| store::append(p, &text, true));
+        let g = write_mirror.map_or(Ok(()), |p| store::append(p, &format!("{e}\n"), false));
         s.and(g)
     })?;
     Ok(e)
