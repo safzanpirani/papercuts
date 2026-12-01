@@ -12,7 +12,7 @@ afterEach(async () => {
 
 async function run(cwd: string, environment: Record<string, string>, ...args: string[]) {
   const child = Bun.spawn({
-    cmd: [process.execPath, "--no-env-file", cli, ...args],
+    cmd: process.env.PAPERCUTS_BIN ? [process.env.PAPERCUTS_BIN, ...args] : [process.execPath, "--no-env-file", cli, ...args],
     cwd,
     env: { PATH: process.env.PATH ?? "", ...environment },
     stdin: "ignore",

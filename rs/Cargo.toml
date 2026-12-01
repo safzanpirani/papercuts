@@ -1,0 +1,24 @@
+[package]
+name = "papercuts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[dependencies]
+# Hash old and new entries the same way as Node crypto.
+sha1 = "0.10"
+# Millisecond RFC3339 timestamps and list date filters.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Keep old/unknown mirror fields and their order through updates.
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+# Bun localeCompare is not byte sorting, even on the two live stores' ASCII paths.
+icu_collator = "2.1"
+
+[profile.dev]
+debug = "line-tables-only"
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

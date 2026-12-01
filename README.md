@@ -162,3 +162,17 @@ partially published history.
 The companion skill is intentionally small: it teaches an agent to record a
 papercut immediately, in one or two useful sentences, without interrupting the
 task or turning the log into an issue tracker.
+
+## Native CLI
+
+The standalone Rust binary in `rs/` reads and writes the same Markdown and JSONL
+as the Bun CLI. To compare them before switching, build with `mbx build --release
+--locked` in `rs/` on the build host. From the project root run:
+
+```sh
+PAPERCUTS_BIN="$PWD/rs/target/release/papercuts" bun test test/cli.test.ts test/native-parity.test.ts
+PAPERCUTS_BIN="$PWD/rs/target/release/papercuts" bun test/live-parity.ts /path/to/store-snapshot.jsonl
+```
+
+The first command includes simultaneous Bun and native writers in a disposable
+store. The second uses only read commands and compares the complete output.

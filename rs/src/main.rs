@@ -1,0 +1,326 @@
+//! Native papercuts CLI. The mirror and Markdown logs remain compatible with the Bun version.
+use serde_json::{Value as Json, json};
+use std::{
+    cmp::Ordering,
+    env, fs,
+    io::{self, IsTerminal, Read},
+    path::{Component, Path, PathBuf},
+};
+type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+macro_rules! re {
+    ($p:literal) => {{
+        static R: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new($p).unwrap());
+        &*R
+    }};
+}
+mod core;
+mod identity;
+mod lifecycle;
+mod report;
+mod store;
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+fn home() -> PathBuf {
+    identity::get("HOME")
+        .or_else(|| identity::get("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(env::home_dir)
+        .unwrap_or_default()
+}
+fn absolute(p: &Path) -> PathBuf {
+    let p = if p.is_absolute() {
+        p.to_owned()
+    } else {
+        env::current_dir().unwrap().join(p)
+    };
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+fn root(cwd: &Path) -> &Path {
+    cwd.ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(cwd)
+}
+fn one(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn collate(a: &str, b: &str) -> Ordering {
+    use icu_collator::{Collator, CollatorBorrowed, options::CollatorOptions};
+    static COLLATOR: std::sync::LazyLock<CollatorBorrowed<'static>> =
+        std::sync::LazyLock::new(|| {
+            Collator::try_new(Default::default(), CollatorOptions::default())
+                .expect("compiled collation data")
+        });
+    COLLATOR.compare(a, b)
+}
+#[derive(Default)]
+struct Options {
+    verb: String,
+    terms: Vec<String>,
+    tags: Vec<String>,
+    files: Vec<String>,
+    agent: Option<String>,
+    model: Option<String>,
+    about: Option<String>,
+    note: Option<String>,
+    since: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+    json: bool,
+    all: bool,
+    fix: bool,
+    global_only: bool,
+}
+impl Options {
+    fn read() -> Result<Self> {
+        let mut it = env::args().skip(1).peekable();
+        it.next_if(|s| s == "--");
+        let verb = it
+            .next_if(|s| {
+                matches!(
+                    s.as_str(),
+                    "add"
+                        | "path"
+                        | "list"
+                        | "search"
+                        | "top"
+                        | "show"
+                        | "resolve"
+                        | "bump"
+                        | "check"
+                        | "tags"
+                        | "help"
+                )
+            })
+            .unwrap_or_else(|| "add".into());
+        let mut o = Options {
+            verb,
+            ..Default::default()
+        };
+        if o.verb == "help" {
+            return Ok(o);
+        }
+        while let Some(a) = it.next() {
+            let mut val = || it.next().ok_or_else(|| format!("{a} requires a value"));
+            match a.as_str() {
+                "--" => {
+                    o.terms.extend(it);
+                    break;
+                }
+                "--help" | "-h" => {
+                    o.verb = "help".into();
+                    break;
+                }
+                "--json" => o.json = true,
+                "--all" => o.all = true,
+                "--global-only" => o.global_only = true,
+                "--fix" => o.fix = true,
+                "--open" | "--resolved" => o.status = Some(a[2..].into()),
+                "--any-status" => o.status = Some("any".into()),
+                "-a" | "--agent" => o.agent = Some(val()?),
+                "-m" | "--model" => o.model = Some(val()?),
+                "-b" | "--about" => o.about = Some(val()?),
+                "--note" => o.note = Some(val()?),
+                "--since" => o.since = Some(val()?),
+                "-f" | "--file" => o.files.push(val()?),
+                "-t" | "--tag" => o.tags.extend(
+                    val()?
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                ),
+                "-n" | "--limit" => {
+                    let v = val()?;
+                    let n = re!(r"^\s*([+-]?[0-9]+)")
+                        .captures(&v)
+                        .and_then(|c| c[1].parse::<f64>().ok())
+                        .filter(|v| *v >= 0.)
+                        .ok_or_else(|| format!("invalid {a} value: {v}"))?;
+                    o.limit = Some(n as usize)
+                }
+                _ if a.starts_with('-') => return Err(format!("unknown option: {a}").into()),
+                _ => o.terms.push(a),
+            }
+        }
+        Ok(o)
+    }
+}
+fn add(o: &Options, cwd: &Path) -> Result<()> {
+    use core::*;
+    let mut msg = o.terms.join(" ").trim().to_owned();
+    if msg.is_empty() && !io::stdin().is_terminal() {
+        io::stdin().read_to_string(&mut msg)?;
+        msg = msg.trim().into()
+    }
+    if msg.is_empty() {
+        return Err("provide a message (see `papercuts --help`)".into());
+    }
+    let mut tags = vec![];
+    for t in o.tags.iter().map(|s| tag(s)).filter(|s| !s.is_empty()) {
+        if tags.contains(&t) {
+            continue;
+        }
+        if !TAGS.contains(&t.as_str()) {
+            let hint = suggest(&t)
+                .map(|s| format!(" — did you mean `{s}`?"))
+                .unwrap_or_default();
+            eprintln!("! non-canonical tag `{t}`{hint} (see `papercuts tags`)")
+        }
+        tags.push(t)
+    }
+    let rows = entries()?;
+    let similar = similar(&rows, &msg, o.about.as_deref().map(about).as_deref());
+    let mut e = record(o, cwd, &msg, &tags)?;
+    if o.json {
+        if let Some((row, _)) = similar {
+            e["similarTo"] = row["id"].clone()
+        }
+        println!("{e:#}")
+    } else {
+        println!("✓ Logged papercut {} → {}", key(&e, "id"), key(&e, "file"));
+        if let Some((row, score)) = similar {
+            let id = key(row, "id");
+            println!(
+                "↺ Similar open papercut {id} (×{}, {}% overlap):",
+                hits(row),
+                (score * 100.).round()
+            );
+            let message = one(key(row, "message"));
+            println!(
+                "  {}",
+                String::from_utf16_lossy(&message.encode_utf16().take(160).collect::<Vec<_>>())
+            );
+            println!("  Same friction? `papercuts bump {id}` counts it instead of duplicating.")
+        }
+    }
+    Ok(())
+}
+fn run() -> Result<()> {
+    let o = Options::read()?;
+    if o.verb == "help" {
+        print!("{}", include_str!("help.txt"));
+        return Ok(());
+    }
+    let cwd = env::current_dir()?;
+    match o.verb.as_str() {
+        "add" => add(&o, &cwd)?,
+        "path" => println!(
+            "{}",
+            core::file(&cwd, o.files.last().map(String::as_str)).display()
+        ),
+        "show" => {
+            let id = o.terms.first().ok_or("show requires a papercut ID")?;
+            let rows = core::entries()?;
+            report::show(&o, &rows[core::find(&rows, id)?])
+        }
+        "list" | "search" => {
+            if o.verb == "search" && o.terms.is_empty() {
+                return Err("search requires at least one term".into());
+            }
+            report::list(&o, &report::select(&o, &cwd, core::entries()?, false)?)
+        }
+        "tags" => report::all_tags(&o, &core::entries()?),
+        "top" => {
+            let dim = o.terms.first().map_or("tag", String::as_str);
+            if !matches!(dim, "tag" | "about" | "project" | "agent" | "model") {
+                return Err(format!("unknown group: {dim} (tag|about|project|agent|model)").into());
+            }
+            report::top(&o, &report::select(&o, &cwd, core::entries()?, false)?, dim)
+        }
+        "bump" | "resolve" => {
+            let id = o
+                .terms
+                .first()
+                .ok_or_else(|| format!("{} requires a papercut ID", o.verb))?;
+            let r = lifecycle::update(id, &o)?;
+            if o.json {
+                println!("{r:#}")
+            } else {
+                let e = &r["entry"];
+                let id = core::key(e, "id");
+                if o.verb == "bump" {
+                    println!("✓ Bumped {id} to ×{} in the global mirror", core::hits(e))
+                } else {
+                    println!("✓ Resolved {id} in the global mirror")
+                }
+                let a = r["annotated"].as_array().unwrap();
+                let m = r["missed"].as_array().unwrap();
+                for p in a {
+                    println!("  annotated {}", p.as_str().unwrap())
+                }
+                for p in m {
+                    eprintln!(
+                        "! {id} not found in {}; pass --file <path> to annotate a moved copy",
+                        p.as_str().unwrap()
+                    )
+                }
+                if a.is_empty() && m.is_empty() {
+                    println!("  no Markdown logs touched (--global-only)")
+                }
+            }
+        }
+        "check" => {
+            let rows = core::entries()?;
+            let rows = if o.files.is_empty() {
+                report::select(&o, &cwd, rows, true)?
+            } else {
+                rows
+            };
+            let drift = lifecycle::check(&o, &rows)?;
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&drift)?)
+            } else if drift.is_empty() {
+                println!("✓ Markdown copies agree with the global mirror.")
+            } else {
+                let mut unfixed = 0;
+                for row in drift {
+                    let id = row["id"].as_str().unwrap_or("------");
+                    let file = core::key(&row, "file");
+                    if row["kind"] == "status" {
+                        let fixed = row["fixed"] == true;
+                        let action = if fixed {
+                            "fixed"
+                        } else if o.fix {
+                            "not fixable"
+                        } else {
+                            "drift"
+                        };
+                        unfixed += usize::from(!fixed);
+                        println!(
+                            "{id}  {action}: mirror says {}, Markdown says {}  {file}",
+                            core::key(&row, "status"),
+                            core::key(&row, "markdownStatus")
+                        )
+                    } else {
+                        println!("{id}  {}  {file}", core::key(&row, "kind"))
+                    }
+                }
+                if unfixed > 0 && !o.fix {
+                    println!(
+                        "\n{unfixed} status drift(s); rerun with --fix to append the missing bullets."
+                    )
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("✗ {e}");
+        std::process::exit(1)
+    }
+}

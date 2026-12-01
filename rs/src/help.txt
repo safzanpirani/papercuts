@@ -1,0 +1,46 @@
+papercuts — log the tiny frustrations agents hit while working
+
+Usage:
+  papercuts [options] <message...>
+  papercuts add [options] <message...>
+  papercuts list [list options]
+  papercuts search <terms...> [list options]
+  papercuts top [tag|about|project|agent|model] [list options]
+  papercuts show <id> [--json]
+  papercuts resolve <id> [--note <text>] [--file <path>... | --global-only]
+  papercuts bump <id> [--file <path>... | --global-only]
+  papercuts check [--all] [--file <path>...] [--fix]
+  papercuts tags
+  papercuts path [--file <path>]
+
+Options:
+  -a, --agent <name>      agent runtime responsible for the entry
+  -m, --model <model-id>  exact model ID responsible for the entry
+  -b, --about <subject>   what the friction is about (tool/CLI/service), not where
+  -t, --tag <tag>         categorize the entry (repeatable, comma-separated ok)
+  -f, --file <path>       override PAPERCUTS.md destination; with `resolve`,
+                          `bump`, and `check`, act on only these logs (repeatable)
+      --global-only       `resolve`/`bump` update only the global mirror
+      --note <text>       resolution note (with `resolve`)
+      --fix               `check` appends the missing lifecycle bullet to drifted copies
+      --json              print JSON instead of text
+  -h, --help              show this help
+
+List options:
+      --all               entries from every project, not just this one
+      --open              only unresolved entries (default for `list`)
+      --resolved          only resolved entries
+      --any-status        both open and resolved
+  -n, --limit <n>         show at most n entries (default 20, 0 for all)
+      --since <date>      only entries at or after this date/time
+  -a, -m, -t, -b          filter by agent, model, tag, or subject
+
+Entries go to PAPERCUTS.md at the enclosing Git root (or the current directory
+outside a Git project) and are mirrored to ~/.papercuts/global.jsonl, which
+`list`, `search`, `top`, `show`, `resolve`, and `bump` read. `search` keeps
+entries whose message, subject, tags, or directory contain every term
+(case-insensitive). Map a subject to the repo that owns it in
+~/.papercuts/subjects.json ({"fleet": "/path/to/fleet"}) and --about also
+files the entry there. `resolve` and `bump` annotate every known Markdown copy
+(the original log and the subject log); `check` reports copies that drifted. PAPERCUTS_AGENT, PAPERCUTS_MODEL_ID, PAPERCUTS_FILE, and
+PAPERCUTS_GLOBAL_FILE (set to "off" to disable the mirror) override defaults.
