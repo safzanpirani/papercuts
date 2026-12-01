@@ -94,17 +94,12 @@ pub fn millis(raw: &str) -> Option<i64> {
             offset(c.get(1).map_or("", |m| m.as_str()))?
         });
         s = s[..c.get(0)?.start()].trim_end()
-    } else if let Some(c) =
-        re!(r"[0-9]:[0-9]{2}(?::[0-9]{2})?([+-][0-9]{1,2}(?::?[0-9]{2})?)$").captures(s)
-    {
-        let z = c.get(1)?;
-        zone = Some(offset(z.as_str())?);
-        s = &s[..z.start()];
     }
     if let Some(c) =
-        re!(r"(?i)\s+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?\s*(am|pm)?$")
+        re!(r"(?i)\s+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?\s*(am|pm)?(?:([+-][0-9]{1,2}(?::?[0-9]{2})?))?$")
             .captures(s)
     {
+        if let Some(z) = c.get(6) { if zone.is_some() {return None} zone=Some(offset(z.as_str())?); }
         let mut h = c[1].parse().ok()?;
         if let Some(ap) = c.get(5) {
             if h > 12 {

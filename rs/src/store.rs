@@ -221,18 +221,39 @@ fn lock(p: &Path) -> Result<Lock> {
         }
     }
 }
+// Match the Bun writer's UTF-16 sort and Windows case-insensitive identity,
+// without changing the spelling used to open the original destination.
+fn lock_key(p: &Path) -> Vec<u16> {
+    #[cfg(windows)]
+    {
+        p.to_string_lossy().to_lowercase().encode_utf16().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_string_lossy().encode_utf16().collect()
+    }
+}
+pub fn same_destination(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        lock_key(a) == lock_key(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
 pub fn with<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut paths = paths
         .iter()
-        .map(|p| canonical(&absolute(p)))
+        .map(|p| canonical(&absolute(p)).map(|p| (lock_key(&p), p)))
         .collect::<io::Result<Vec<_>>>()?;
-    paths.sort_by(|a, b| {
-        a.to_string_lossy()
-            .encode_utf16()
-            .cmp(b.to_string_lossy().encode_utf16())
-    });
-    paths.dedup();
-    let _held = paths.iter().map(|p| lock(p)).collect::<Result<Vec<_>>>()?;
+    paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    paths.dedup_by(|a, b| a.0 == b.0);
+    let _held = paths
+        .iter()
+        .map(|(_, p)| lock(p))
+        .collect::<Result<Vec<_>>>()?;
     f()
 }
 pub fn atomic(p: &Path, data: impl AsRef<[u8]>) -> Result<()> {

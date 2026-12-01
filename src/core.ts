@@ -492,9 +492,18 @@ async function destinationPath(file: string, followed = 0): Promise<string> {
   }
 }
 
+// Use the same UTF-16 sort keys as the native writer. Preserve the supplied
+// spelling for IO and reports; Windows aliases still share one lock and write.
+function destinationKey(path: string): string { return process.platform === "win32" ? path.toLowerCase() : path; }
+function uniqueFiles(paths: string[]): Map<string,string> {
+  const files = new Map<string,string>();
+  for (const path of paths) { const key=destinationKey(path); if (!files.has(key)) files.set(key,path); }
+  return files;
+}
 /** Acquire every destination in the same order, regardless of its store role. */
 async function withFileLocks<T>(files: string[], run: () => Promise<T>): Promise<T> {
-  const unique = [...new Set(await Promise.all(files.map(destinationPath)))].sort();
+  const byKey = uniqueFiles(await Promise.all(files.map(file => destinationPath(file))));
+  const unique = [...byKey.keys()].sort().map(k => byKey.get(k)!);
   const acquire = (index: number): Promise<T> => index === unique.length
     ? run()
     : withFileLock(unique[index]!, () => acquire(index + 1));
@@ -733,16 +742,17 @@ async function updateEntry(
     // Discover destinations, then re-read lifecycle state under the full lock set.
     const snapshot = await readTarget();
     const requested = options.files ?? await markdownCopies(snapshot.target, environment);
-    const destinations = await Promise.all(requested.map(destinationPath));
-    const files = [...new Set(destinations)];
+    const destinations = await Promise.all(requested.map(file => destinationPath(file)));
+    const byKey = uniqueFiles(destinations);
+    const files = [...byKey.values()];
     const globalPath = await destinationPath(globalFile);
-    if (files.includes(globalPath)) throw new Error("global mirror cannot also be a Markdown log");
+    if (byKey.has(destinationKey(globalPath))) throw new Error("global mirror cannot also be a Markdown log");
     const result = await withFileLocks([globalPath, ...files], async () => {
       const { bytes, start, end, target } = await readTarget();
       const currentRequested = options.files ?? await markdownCopies(target, environment);
-      const currentFiles = [...new Set(await Promise.all(currentRequested.map(destinationPath)))];
+      const currentFiles = uniqueFiles(await Promise.all(currentRequested.map(file => destinationPath(file))));
       // Replacements or changed subject mappings must not acquire locks out of order.
-      if (currentFiles.length !== files.length || currentFiles.some((file) => !files.includes(file))) return undefined;
+      if (currentFiles.size !== byKey.size || [...currentFiles.keys()].some(key => !byKey.has(key))) return undefined;
       const { entry, bullets } = apply(target);
       const annotated: string[] = [];
       const missed: string[] = [];
@@ -995,7 +1005,7 @@ export interface MirrorWrite {
 export async function writeUniqueMirrors(mirrors: MirrorWrite[]): Promise<void> {
   const seen = new Set<string>();
   const unique = mirrors.filter((mirror) => {
-    const destination = resolve(mirror.file);
+    const destination = destinationKey(resolve(mirror.file));
     if (seen.has(destination)) return false;
     seen.add(destination);
     return true;
@@ -1048,14 +1058,14 @@ export async function recordPapercut(options: {
     await appendMarkdownLogUnlocked(primary, text);
 
     const mirrors: MirrorWrite[] = [];
-    if (subjectPath && subjectPath !== primary) {
+    if (subjectPath && destinationKey(subjectPath) !== destinationKey(primary)) {
       mirrors.push({
         file: subjectPath,
         write: () => appendMarkdownLogUnlocked(subjectPath, text),
       });
     }
 
-    if (globalPath && globalPath !== primary) {
+    if (globalPath && destinationKey(globalPath) !== destinationKey(primary)) {
       mirrors.push({
         file: globalPath,
         write: async () => {

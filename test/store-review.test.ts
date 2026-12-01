@@ -172,3 +172,62 @@ paired(
   },
   20000,
 );
+
+test.skipIf(!native || process.platform !== "win32")(
+  "opposite-case Windows paths share one lock order and one Markdown annotation",
+  async () => {
+    const f = setup();
+    try {
+      const md = join(f.root, "A.md"),
+        alias = join(f.root, "a.md"),
+        mirror = join(f.root, "b.jsonl");
+      const original = Bun.spawnSync(
+        [...old, "add", "--json", "case-sensitive lock ordering regression"],
+        {
+          env: { ...f.env, PAPERCUTS_FILE: md, PAPERCUTS_GLOBAL_FILE: mirror },
+        },
+      );
+      expect(original.exitCode).toBe(0);
+      const { id } = JSON.parse(original.stdout.toString());
+      const workers = Array.from({ length: 16 }, (_, i) => {
+        const file = i % 2 ? alias : md;
+        return Bun.spawn(
+          [
+            ...writers()[i % 2]!,
+            "bump",
+            id,
+            "--file",
+            file,
+            "--file",
+            i % 2 ? md : alias,
+            "--json",
+          ],
+          {
+            env: {
+              ...f.env,
+              PAPERCUTS_GLOBAL_FILE: i % 2 ? join(f.root, "B.jsonl") : mirror,
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+      });
+      const results = await Promise.all(
+        workers.map(async (p) =>
+          Promise.all([p.exited, p.stdout.text(), p.stderr.text()]),
+        ),
+      );
+      for (const [code, out, err] of results) {
+        expect([code, err]).toEqual([0, ""]);
+        expect(JSON.parse(out).annotated).toHaveLength(1);
+      }
+      expect(JSON.parse(readFileSync(mirror, "utf8")).occurrences).toBe(17);
+      expect(
+        readFileSync(md, "utf8").match(/\*\*Hit again:\*\*/g),
+      ).toHaveLength(16);
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  },
+  20000,
+);

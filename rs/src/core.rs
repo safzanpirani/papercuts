@@ -233,11 +233,14 @@ pub fn record(o: &Options, cwd: &Path, msg: &str, taglist: &[String]) -> Result<
         store::append(&primary, &text, true)?;
         let s = sub
             .as_ref()
-            .filter(|p| *p != &primary)
+            .filter(|p| !store::same_destination(p, &primary))
             .map_or(Ok(()), |p| store::append(p, &text, true));
         let g = mirror
             .as_ref()
-            .filter(|p| *p != &primary && Some(*p) != sub.as_ref())
+            .filter(|p| {
+                !store::same_destination(p, &primary)
+                    && !sub.as_ref().is_some_and(|s| store::same_destination(p, s))
+            })
             .map_or(Ok(()), |p| store::append(p, &format!("{e}\n"), false));
         s.and(g)
     })?;

@@ -69,10 +69,10 @@ fn bullet(e: &Json) -> Option<String> {
     }
 }
 fn destinations(req: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let mut out = vec![];
+    let mut out: Vec<(PathBuf, PathBuf)> = vec![];
     for p in req {
         let canon = store::canonical(p)?;
-        if !out.iter().any(|(k, _)| k == &canon) {
+        if !out.iter().any(|(k, _)| store::same_destination(k, &canon)) {
             out.push((canon, p.clone()));
         }
     }
@@ -173,7 +173,7 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
         let (_, _, snapshot) = target(&mirror, id)?;
         let files = destinations(&get_paths(&snapshot))?;
         let g = store::canonical(&mirror)?;
-        if files.iter().any(|(p, _)| p == &g) {
+        if files.iter().any(|(p, _)| store::same_destination(p, &g)) {
             return Err("global mirror cannot also be a Markdown log".into());
         }
         let mut paths = vec![g];
@@ -185,7 +185,7 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
             if fresh.len() != files.len()
                 || fresh
                     .iter()
-                    .any(|(p, _)| !files.iter().any(|(q, _)| p == q))
+                    .any(|(p, _)| !files.iter().any(|(q, _)| store::same_destination(p, q)))
             {
                 return Ok(None);
             }
