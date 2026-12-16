@@ -118,8 +118,13 @@ Each entry carries a short ID and a status. `papercuts list` shows open ones by
 default; `papercuts resolve <id> --note "<fix>"` closes one in the mirror and
 annotates every known Markdown copy, and `papercuts bump <id>` counts a repeat
 instead of appending a near-duplicate. `add` compares each new message against
-open entries and points at a likely match. Entries written before IDs and
-statuses existed get both derived on read, so old logs keep working unchanged.
+open entries and points at a likely match. When no entry shares enough words,
+and `~/.config/see/key` (or `PAPERCUTS_DECIDE_KEYS`) holds Gemini API keys, one
+per line, `add` asks Google's `gemini-decision-2` which open entry reports the
+same friction in other words; `PAPERCUTS_DECIDE=0` turns that off. The message
+and up to 24 open entries go to Google, so keep secrets out of messages. Entries
+written before IDs and statuses existed get both derived on read, so old logs
+keep working unchanged.
 
 Lifecycle annotations match an entry's ID first; timestamp matching applies only to legacy headings without IDs. Bumping a resolved entry reopens it and clears its current resolution fields. The Markdown log retains the resolution and repeat history.
 

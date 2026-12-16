@@ -637,6 +637,85 @@ export function findSimilar(
   return best;
 }
 
+/** Candidates the decision model chooses among: open entries sharing a word or the subject, best first. */
+const DECIDE_CANDIDATES = 24;
+/**
+ * Above this P(none) the model saw no open papercut reporting the same friction. Calibrated 2026-12-16 on
+ * ampere's 92 open entries: rewordings of six entries 0.006-0.028, six new frictions (four naming a tool
+ * that has an open entry) 0.98-0.99.
+ */
+const DECIDE_NONE_BELOW = 0.5;
+const DECIDE_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
+
+/**
+ * The open entry Gemini Decision 2 judges to report the same friction, for the rewordings word overlap
+ * misses. Keys: one free Gemini key per line in PAPERCUTS_DECIDE_KEYS (default ~/.config/see/key); none,
+ * PAPERCUTS_DECIDE=0, a failure or a slow answer (8 s) all mean no answer. The native CLI does the same.
+ */
+export async function sameFriction(
+  entries: Papercut[],
+  candidate: { message: string; about?: string },
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<Papercut | undefined> {
+  if (environment.PAPERCUTS_DECIDE === "0") return undefined;
+  const keyFile = environment.PAPERCUTS_DECIDE_KEYS || join(environment.HOME?.trim() || homedir(), ".config", "see", "key");
+  const keys = (await readFile(keyFile, "utf8").catch(() => ""))
+    .split("\n")
+    .map((key) => key.trim())
+    .filter(Boolean);
+  if (!keys.length) return undefined;
+  const words = significantWords(candidate.message);
+  const subject = candidate.about || undefined;
+  const candidates = entries
+    .filter((entry) => entry.status === "open")
+    .map((entry) => {
+      const shared = [...significantWords(entry.message)].filter((word) => words.has(word)).length;
+      return { entry, score: shared + (subject && entry.about === subject ? 3 : 0) };
+    })
+    .filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, DECIDE_CANDIDATES)
+    .map(({ entry }) => entry);
+  if (!candidates.length) return undefined;
+  const clip = (text: string, n: number) => [...text].slice(0, n).join("");
+  const criteria: Record<string, string> = {};
+  candidates.forEach((entry, i) => (criteria[`p${i}`] = `[${entry.about || "-"}] ${clip(entry.message, 300)}`));
+  criteria.none = "None of these reports the same friction";
+  const body = JSON.stringify({
+    model: "gemini-decision-2",
+    input: JSON.stringify({ new: { about: subject ?? "", message: clip(candidate.message, 600) } }),
+    questions: {
+      same: {
+        type: "choice",
+        instructions:
+          "`new` is a friction an agent just logged. Pick the open papercut that reports the same friction: the same tool or workflow failing in the same way, even in other words. Pick none when no open papercut reports this same failure; a different failure of the same tool is none.",
+        criteria,
+      },
+    },
+  });
+  const deadline = AbortSignal.timeout(8_000);
+  for (const key of keys) {
+    const response = await fetch(DECIDE_URL, {
+      method: "POST",
+      headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
+      body,
+      redirect: "error",
+      signal: deadline,
+    }).catch(() => undefined);
+    if (!response) return undefined;
+    if (response.status === 403 || response.status === 429) continue;
+    if (response.status !== 200) return undefined;
+    const answer = ((await response.json().catch(() => undefined)) as
+      | { answers?: { same?: { choice?: string; probabilities?: Record<string, number> } } }
+      | undefined)?.answers?.same;
+    const none = answer?.probabilities?.none;
+    const choice = answer?.choice;
+    if (typeof choice !== "string" || !/^p\d+$/.test(choice)) return undefined;
+    return typeof none === "number" && none >= 0 && none < DECIDE_NONE_BELOW ? candidates[Number(choice.slice(1))] : undefined;
+  }
+  return undefined;
+}
+
 /**
  * Locate an entry's section in a Markdown log. Matches on the ID when present and
  * falls back to the timestamp for pre-ID entries. `bulletsEnd` is the index just

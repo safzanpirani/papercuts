@@ -72,6 +72,35 @@ function fixture(root: string) {
     },
   };
 }
+paired("add still logs when the decision service returns a malformed answer", () => {
+  const root = mkdtempSync(join(tmpdir(), "papercuts-decision-"));
+  try {
+    const keys = join(root, "keys"), preload = join(root, "fetch.js");
+    writeFileSync(keys, "test-key\n");
+    writeFileSync(preload, `globalThis.fetch = async () => new Response(process.env.REPLY);`);
+    writeFileSync(join(root, "curl"), `#!/bin/sh\ncat >/dev/null\nprintf '%s\\n200' "$REPLY"\n`, { mode: 0o755 });
+    for (const cmd of [[...reference.slice(0, 2), "--preload", preload, reference[2]!], [resolve(native!)]]) {
+      const f = fixture(join(root, cmd.length === 1 ? "native" : "bun"));
+      for (const [message, answers, match] of [
+        ["parser broke", [], false],
+        ["parser stopped", { same: { choice: 1, probabilities: { none: 0.01 } } }, false],
+        ["parser stalled", { same: { choice: "p0", probabilities: { none: 0.5 } } }, false],
+        ["parser failed", { same: { choice: "p0", probabilities: { none: 0.01 } } }, true],
+      ] as const) {
+        const run = Bun.spawnSync([...cmd, "add", "--json", "-b", "tool", message], {
+          cwd: f.project,
+          env: { ...f.env, PATH: `${root}:${f.env.PATH}`, PAPERCUTS_DECIDE_KEYS: keys, REPLY: JSON.stringify({ answers }) },
+        });
+        expect(run.exitCode, run.stderr.toString()).toBe(0);
+        const entry = JSON.parse(run.stdout.toString());
+        expect(entry.similarTo).toBe(match ? f.id : undefined);
+        expect(readFileSync(f.global, "utf8")).toContain(entry.id);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 paired(
   "each verb matches the old executable, including persisted data and failure streams",
   () => {

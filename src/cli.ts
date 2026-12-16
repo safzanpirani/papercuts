@@ -12,6 +12,7 @@ import {
   normalizeTags,
   readGlobalEntries,
   recordPapercut,
+  sameFriction,
   type LifecycleResult,
   resolveLogFile,
   resolvePapercut,
@@ -363,10 +364,11 @@ async function runAdd(parsed: ParsedArgs): Promise<void> {
   }
 
   const about = parsed.about ? normalizeAbout(parsed.about) : undefined;
-  const similar = findSimilar(
-    (await readGlobalEntries()).filter((entry) => entry.status === "open"),
-    { message, about },
-  );
+  const open = (await readGlobalEntries()).filter((entry) => entry.status === "open");
+  // Word overlap first; the decision model only when overlap finds nothing (no score: its pick).
+  const overlap = findSimilar(open, { message, about });
+  const decided = overlap ? undefined : await sameFriction(open, { message, about });
+  const similar: { entry: Papercut; score?: number } | undefined = overlap ?? (decided && { entry: decided });
 
   const entry = await recordPapercut({
     message,
@@ -383,9 +385,8 @@ async function runAdd(parsed: ParsedArgs): Promise<void> {
   }
   console.log(`✓ Logged papercut ${entry.id} → ${entry.file}`);
   if (similar) {
-    console.log(
-      `↺ Similar open papercut ${similar.entry.id} (×${similar.entry.occurrences}, ${Math.round(similar.score * 100)}% overlap):`,
-    );
+    const how = similar.score === undefined ? "decision model" : `${Math.round(similar.score * 100)}% overlap`;
+    console.log(`↺ Similar open papercut ${similar.entry.id} (×${similar.entry.occurrences}, ${how}):`);
     console.log(`  ${similar.entry.message.replace(/\s+/g, " ").trim().slice(0, 160)}`);
     console.log(`  Same friction? \`papercuts bump ${similar.entry.id}\` counts it instead of duplicating.`);
   }

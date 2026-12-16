@@ -182,7 +182,11 @@ fn add(o: &Options, cwd: &Path) -> Result<()> {
         tags.push(t)
     }
     let rows = entries()?;
-    let similar = similar(&rows, &msg, o.about.as_deref().map(about).as_deref());
+    let subj = o.about.as_deref().map(about);
+    // Word overlap first; the decision model only when overlap finds nothing (None = its pick, no score).
+    let similar = similar(&rows, &msg, subj.as_deref())
+        .map(|(row, score)| (row, Some(score)))
+        .or_else(|| same_friction(&rows, &msg, subj.as_deref()).map(|row| (row, None)));
     let mut e = record(o, cwd, &msg, &tags)?;
     if o.json {
         if let Some((row, _)) = similar {
@@ -193,11 +197,17 @@ fn add(o: &Options, cwd: &Path) -> Result<()> {
         println!("✓ Logged papercut {} → {}", key(&e, "id"), key(&e, "file"));
         if let Some((row, score)) = similar {
             let id = key(row, "id");
-            println!(
-                "↺ Similar open papercut {id} (×{}, {}% overlap):",
-                hits(row),
-                (score * 100.).round()
-            );
+            match score {
+                Some(score) => println!(
+                    "↺ Similar open papercut {id} (×{}, {}% overlap):",
+                    hits(row),
+                    (score * 100.).round()
+                ),
+                None => println!(
+                    "↺ Similar open papercut {id} (×{}, decision model):",
+                    hits(row)
+                ),
+            }
             let message = one(key(row, "message"));
             println!(
                 "  {}",

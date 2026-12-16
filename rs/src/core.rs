@@ -211,6 +211,125 @@ pub fn similar<'a>(rows: &'a [Json], msg: &str, subj: Option<&str>) -> Option<(&
     }
     best
 }
+/// Candidates the decision model chooses among: open entries sharing a word or the subject, best first.
+const DECIDE_CANDIDATES: usize = 24;
+/// Above this P(none) the model saw no open papercut reporting the same friction. Calibrated 2026-12-16
+/// on ampere's 92 open entries: rewordings of six entries 0.006-0.028, six new frictions (four naming a
+/// tool that has an open entry) 0.98-0.99.
+const DECIDE_NONE_BELOW: f64 = 0.5;
+const DECIDE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
+/// The open entry Gemini Decision 2 judges to report the same friction, for the rewordings word overlap
+/// misses. Keys: one free Gemini key per line in PAPERCUTS_DECIDE_KEYS (default ~/.config/see/key); none,
+/// PAPERCUTS_DECIDE=0, a failure or a slow answer (8 s) all mean no answer. curl carries the request, the
+/// keys going through its config on stdin, never argv.
+pub fn same_friction<'a>(rows: &'a [Json], msg: &str, subj: Option<&str>) -> Option<&'a Json> {
+    if identity::get("PAPERCUTS_DECIDE").as_deref() == Some("0") {
+        return None;
+    }
+    let path = identity::get("PAPERCUTS_DECIDE_KEYS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config/see/key"));
+    let text = fs::read_to_string(path).ok()?;
+    let keys = text.lines().map(str::trim).filter(|k| !k.is_empty());
+    let a = words(msg);
+    let subj = subj.filter(|s| !s.is_empty());
+    let mut scored: Vec<(usize, &Json)> = rows
+        .iter()
+        .filter(|e| e["status"] == "open")
+        .map(|e| {
+            let shared = a.intersection(&words(key(e, "message"))).count();
+            (
+                shared
+                    + if subj.is_some_and(|s| e["about"] == s) {
+                        3
+                    } else {
+                        0
+                    },
+                e,
+            )
+        })
+        .filter(|(s, _)| *s > 0)
+        .collect();
+    scored.sort_by_key(|x| std::cmp::Reverse(x.0));
+    scored.truncate(DECIDE_CANDIDATES);
+    if scored.is_empty() {
+        return None;
+    }
+    let clip = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let mut criteria = serde_json::Map::new();
+    for (i, (_, e)) in scored.iter().enumerate() {
+        let about = e["about"].as_str().filter(|s| !s.is_empty()).unwrap_or("-");
+        criteria.insert(
+            format!("p{i}"),
+            json!(format!("[{about}] {}", clip(key(e, "message"), 300))),
+        );
+    }
+    criteria.insert(
+        "none".into(),
+        json!("None of these reports the same friction"),
+    );
+    let input =
+        json!({"new": {"about": subj.unwrap_or(""), "message": clip(msg, 600)}}).to_string();
+    let body = json!({"model": "gemini-decision-2", "input": input, "questions": {"same": {"type": "choice",
+        "instructions": "`new` is a friction an agent just logged. Pick the open papercut that reports the same friction: the same tool or workflow failing in the same way, even in other words. Pick none when no open papercut reports this same failure; a different failure of the same tool is none.",
+        "criteria": criteria}}})
+    .to_string();
+    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let started = std::time::Instant::now();
+    for k in keys {
+        let left = 8. - started.elapsed().as_secs_f64();
+        if left < 0.001 {
+            return None;
+        }
+        let config = format!(
+            "header = \"x-goog-api-key: {}\"\nheader = \"Content-Type: application/json\"\ndata-binary = \"{}\"\n",
+            quote(k),
+            quote(&body)
+        );
+        let mut child = std::process::Command::new("curl")
+            .args([
+                "-q",
+                "-sS",
+                "--max-time",
+                &format!("{left:.3}"),
+                "-K",
+                "-",
+                "-w",
+                "\n%{http_code}",
+                DECIDE_URL,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        std::io::Write::write_all(&mut child.stdin.take()?, config.as_bytes()).ok()?;
+        let out = child.wait_with_output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let out = String::from_utf8_lossy(&out.stdout);
+        let (reply, code) = out.rsplit_once('\n')?;
+        match code {
+            "200" => {}
+            "403" | "429" => continue,
+            _ => return None,
+        }
+        let body = serde_json::from_str::<Json>(reply).ok()?;
+        let answer = &body["answers"]["same"];
+        let none = answer["probabilities"]["none"].as_f64()?;
+        let pick = answer["choice"]
+            .as_str()?
+            .strip_prefix('p')?
+            .parse::<usize>()
+            .ok()?;
+        return (0.0..DECIDE_NONE_BELOW)
+            .contains(&none)
+            .then(|| scored.get(pick).map(|(_, e)| *e))
+            .flatten();
+    }
+    None
+}
 pub fn record(o: &Options, cwd: &Path, msg: &str, taglist: &[String]) -> Result<Json> {
     let file = file(cwd, o.files.last().map(String::as_str));
     let time = now();
