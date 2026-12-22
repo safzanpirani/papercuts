@@ -129,13 +129,33 @@ pub fn entries() -> Result<Vec<Json>> {
         .filter_map(|l| decode_record(l.as_bytes()))
         .collect())
 }
+/// The mirror holds what this machine logged. A PAPERCUTS.md synced from another
+/// machine can hold more, so an ID found only there is named with its line.
+pub fn missing(prefix: &str) -> String {
+    let missing = format!("no papercut with ID {prefix}");
+    let found = env::current_dir().ok().and_then(|cwd| {
+        let file = file(&cwd, None);
+        let text = String::from_utf8_lossy(&fs::read(&file).ok()?).into_owned();
+        let line = text
+            .split('\n')
+            .position(|l| re!(r"^## [0-9a-f]{6} · ").is_match(l) && l[3..].starts_with(prefix))?;
+        Some((file, line + 1))
+    });
+    match found {
+        Some((file, line)) => format!(
+            "{missing} in this machine's mirror; it is only in {}:{line} (logged on another machine, or before this mirror began)",
+            file.display()
+        ),
+        None => missing,
+    }
+}
 pub fn find(rows: &[Json], prefix: &str) -> Result<usize> {
     let mut found = rows
         .iter()
         .enumerate()
         .filter(|(_, e)| key(e, "id").starts_with(prefix));
     let Some((i, first)) = found.next() else {
-        return Err(format!("no papercut with ID {prefix}").into());
+        return Err(missing(prefix).into());
     };
     if let Some((_, second)) = found.next() {
         let mut ids = vec![key(first, "id"), key(second, "id")];

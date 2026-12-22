@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -102,4 +102,27 @@ test("search filters entries by text instead of logging `search <terms>` as a ne
 
   expect(await readFile(environment.PAPERCUTS_FILE, "utf8")).toBe(markdown);
   expect(await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8")).toBe(mirror);
+});
+
+test("an ID that only a synced PAPERCUTS.md holds is reported with its place", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
+  directories.push(root);
+  const environment = {
+    HOME: root,
+    PAPERCUTS_FILE: join(root, "PAPERCUTS.md"),
+    PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"),
+    PAPERCUTS_AGENT: "test-agent",
+    PAPERCUTS_MODEL_ID: "test-model",
+  };
+  const markdown = "# Papercuts\n\n## df08f4 · 2026-11-03T12:28:48.280Z — omp — some-model\n\n- **Directory:** `/x`\n\nA black band.\n\n";
+  await writeFile(environment.PAPERCUTS_FILE, markdown);
+
+  for (const args of [["show", "df08f4"], ["resolve", "df08", "--note", "fixed"], ["bump", "df08f4"]]) {
+    const result = await run(root, environment, ...args);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(
+      `no papercut with ID ${args[1]} in this machine's mirror; it is only in ${environment.PAPERCUTS_FILE}:3 (logged on another machine, or before this mirror began)`);
+  }
+  expect((await run(root, environment, "show", "zzzzzz")).stderr.trimEnd()).toEndWith("no papercut with ID zzzzzz");
+  expect(await readFile(environment.PAPERCUTS_FILE, "utf8")).toBe(markdown);
 });

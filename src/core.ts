@@ -1,5 +1,5 @@
 import { appendFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink } from "node:fs/promises";
-import { existsSync, createReadStream, realpath as fsRealpath } from "node:fs";
+import { existsSync, createReadStream, readFileSync, realpath as fsRealpath } from "node:fs";
 import { promisify } from "node:util";
 import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
@@ -821,10 +821,22 @@ export interface LifecycleResult {
   missed: string[];
 }
 
+/** The mirror holds what this machine logged. A PAPERCUTS.md synced from another
+ *  machine can hold more, so an ID found only there is named with its line. */
+function missingPapercut(id: string): string {
+  const missing = `no papercut with ID ${id}`;
+  const file = resolveLogFile(process.cwd());
+  let text: string;
+  try { text = readFileSync(file, "utf8"); } catch { return missing; }
+  const line = text.split("\n").findIndex((l) => /^## [0-9a-f]{6} · /.test(l) && l.slice(3).startsWith(id));
+  return line < 0 ? missing
+    : `${missing} in this machine's mirror; it is only in ${file}:${line + 1} (logged on another machine, or before this mirror began)`;
+}
+
 /** Looks up one entry by full ID or unique ID prefix. */
 export function findPapercut(entries: Papercut[], id: string): Papercut {
   const matches = entries.filter((entry) => entry.id.startsWith(id));
-  if (!matches.length) throw new Error(`no papercut with ID ${id}`);
+  if (!matches.length) throw new Error(missingPapercut(id));
   if (matches.length > 1) throw new Error(`ID ${id} is ambiguous (${matches.map((e) => e.id).join(", ")})`);
   return matches[0]!;
 }

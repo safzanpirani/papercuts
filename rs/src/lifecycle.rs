@@ -119,9 +119,7 @@ fn target(path: &Path, prefix: &str) -> Result<(Vec<u8>, std::ops::Range<usize>,
         )
         .into());
     }
-    let (range, row) = hits
-        .pop()
-        .ok_or_else(|| format!("no papercut with ID {prefix}"))?;
+    let (range, row) = hits.pop().ok_or_else(|| crate::core::missing(prefix))?;
     Ok((data, range, row))
 }
 fn lossy_surrogates(s: &str) -> String {
