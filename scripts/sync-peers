@@ -1,0 +1,62 @@
+#!/bin/bash
+# Exchange papercuts logs over ssh, from one machine that reaches the others.
+#
+#   sync-peers <this machine> <other machine>...      names are ssh host names
+#
+# Fetches ~/.papercuts/global.jsonl of every other machine into ~/.papercuts/peers/<machine>.jsonl,
+# then gives every machine the logs it does not write itself. The papercuts CLI merges what lies there
+# and never uses the network. A machine that is off keeps its last copy everywhere until the next run.
+# Each machine writes only its own log, and a copy replaces the old one only when it arrived whole.
+set -u
+umask 077
+[ $# -ge 2 ] || { sed -n '4p' "$0" >&2; exit 2; }
+for name in "$@"; do
+  case $name in '' | [!A-Za-z0-9]* | *[!A-Za-z0-9_-]*) echo "sync-peers: bad machine name: $name" >&2; exit 2 ;; esac
+done
+self=$1
+shift
+
+store=$HOME/.papercuts
+peers=$store/peers
+new=.new-$$
+mkdir -p "$peers" || exit 1
+trap 'rm -f "$peers"/*"$new"' EXIT
+remote() { ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$@"; }
+
+status=0
+reached=
+for machine in "$@"; do
+  # A machine without a log yet answers with an empty one.
+  remote "$machine" 'cd ~/.papercuts 2>/dev/null && [ -e global.jsonl ] || exit 0; cat global.jsonl' \
+    >"$peers/$machine$new" </dev/null
+  code=$?
+  if [ $code -eq 255 ]; then
+    echo "sync-peers: $machine cannot be reached; its last copy stays"
+  elif [ $code -ne 0 ]; then
+    echo "sync-peers: reading the log on $machine failed ($code)" >&2
+    status=1
+  else
+    cmp -s "$peers/$machine$new" "$peers/$machine.jsonl" || mv -f "$peers/$machine$new" "$peers/$machine.jsonl"
+    reached="$reached $machine"
+  fi
+done
+
+if [ -e "$store/global.jsonl" ]; then cp "$store/global.jsonl" "$peers/$self$new" || exit 1; else : >"$peers/$self$new"; fi
+for machine in $reached; do
+  for name in "$self" "$@"; do
+    [ "$name" != "$machine" ] || continue
+    log=$peers/$name.jsonl
+    [ "$name" != "$self" ] || log=$peers/$self$new
+    [ -e "$log" ] || continue
+    # ssh can end early with a clean end of input, so the other side counts the bytes before it swaps.
+    remote "$machine" "umask 077; mkdir -p ~/.papercuts/peers && cd ~/.papercuts/peers && cat >$name$new &&
+      if [ \$(wc -c <$name$new) -eq $(($(wc -c <"$log"))) ]; then
+        if cmp -s $name$new $name.jsonl; then rm $name$new; else mv -f $name$new $name.jsonl; fi
+      else rm -f $name$new; exit 1; fi" <"$log" || {
+      echo "sync-peers: giving $machine the log of $name failed" >&2
+      status=1
+    }
+  done
+done
+echo "sync-peers: exchanged with${reached:- nobody}"
+exit $status

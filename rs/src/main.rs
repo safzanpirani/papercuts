@@ -271,24 +271,28 @@ fn run() -> Result<()> {
                 for p in a {
                     println!("  annotated {}", p.as_str().unwrap())
                 }
-                for p in m {
-                    eprintln!(
-                        "! {id} not found in {}; pass --file <path> to annotate a moved copy",
-                        p.as_str().unwrap()
-                    )
-                }
-                if a.is_empty() && m.is_empty() {
-                    println!("  no Markdown logs touched (--global-only)")
+                if let Some(host) = e["host"].as_str() {
+                    println!("  logged on {host}, which sees this after the next sync-peers run")
+                } else {
+                    for p in m {
+                        eprintln!(
+                            "! {id} not found in {}; pass --file <path> to annotate a moved copy",
+                            p.as_str().unwrap()
+                        )
+                    }
+                    if a.is_empty() && m.is_empty() {
+                        println!("  no Markdown logs touched (--global-only)")
+                    }
                 }
             }
         }
         "check" => {
-            let rows = core::entries()?;
-            let rows = if o.files.is_empty() {
-                report::select(&o, &cwd, rows, true)?
-            } else {
-                rows
-            };
+            let mut rows = core::entries()?;
+            // Without --file, only this machine's entries: another machine's logs are not here to check.
+            if o.files.is_empty() {
+                rows.retain(|e| e["host"].is_null());
+                rows = report::select(&o, &cwd, rows, true)?
+            }
             let drift = lifecycle::check(&o, &rows)?;
             if o.json {
                 println!("{}", serde_json::to_string_pretty(&drift)?)

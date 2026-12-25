@@ -59,7 +59,8 @@ List options:
 
 Entries go to PAPERCUTS.md at the enclosing Git root (or the current directory
 outside a Git project) and are mirrored to ~/.papercuts/global.jsonl, which
-\`list\`, \`search\`, \`top\`, \`show\`, \`resolve\`, and \`bump\` read. \`search\` keeps
+\`list\`, \`search\`, \`top\`, \`show\`, \`resolve\`, and \`bump\` read together with the
+other machines' logs in ~/.papercuts/peers (marked @machine). \`search\` keeps
 entries whose message, subject, tags, or directory contain every term
 (case-insensitive). Map a subject to the repo that owns it in
 ~/.papercuts/subjects.json ({"fleet": "/path/to/fleet"}) and --about also
@@ -241,8 +242,9 @@ function describe(entry: Papercut): string {
   const meta = bits.length ? `  [${bits.join(", ")}]` : "";
   const seen = entry.occurrences > 1 ? `  ×${entry.occurrences}` : "";
   const state = entry.status === "resolved" ? "  ✓resolved" : "";
+  const host = entry.host ? `  @${entry.host}` : "";
   return [
-    `${entry.id}  ${entry.timestamp}  ${entry.agent} — ${entry.modelId}${meta}${seen}${state}`,
+    `${entry.id}  ${entry.timestamp}  ${entry.agent} — ${entry.modelId}${meta}${seen}${state}${host}`,
     `  ${entry.directory}`,
     `  ${entry.message.replace(/\s+/g, " ").trim()}`,
     "",
@@ -284,6 +286,7 @@ async function runShow(parsed: ParsedArgs): Promise<void> {
     `  directory: ${entry.directory}`,
     `  log:       ${entry.file}`,
   ];
+  if (entry.host) lines.push(`  machine:   ${entry.host}`);
   if (bits.length) lines.push(`  tags:      ${bits.join(", ")}`);
   if (entry.lastSeen) lines.push(`  last seen: ${entry.lastSeen}`);
   if (entry.resolvedAt) lines.push(`  resolved:  ${entry.resolvedAt}${entry.resolution ? ` — ${entry.resolution}` : ""}`);
@@ -408,14 +411,21 @@ function reportLifecycle(parsed: ParsedArgs, verb: string, result: LifecycleResu
   const count = verb === "Bumped" ? ` to ×${entry.occurrences}` : "";
   console.log(`✓ ${verb} ${entry.id}${count} in the global mirror`);
   for (const file of annotated) console.log(`  annotated ${file}`);
+  if (entry.host) {
+    console.log(`  logged on ${entry.host}, which sees this after the next sync-peers run`);
+    return;
+  }
   for (const file of missed) console.error(`! ${entry.id} not found in ${file}; pass --file <path> to annotate a moved copy`);
   if (!annotated.length && !missed.length) console.log("  no Markdown logs touched (--global-only)");
 }
 
 async function runCheck(parsed: ParsedArgs): Promise<void> {
   const files = parsed.files.length ? parsed.files.map((file) => resolve(file)) : undefined;
-  // An explicit file is checked against every entry it holds, wherever it was filed.
-  const entries = files ? await readGlobalEntries() : await selectEntries({ ...parsed, status: "any" });
+  // An explicit file is checked against every entry it holds, wherever it was filed. Without one, only
+  // this machine's entries: another machine's logs are not here to check.
+  const entries = files
+    ? await readGlobalEntries()
+    : (await selectEntries({ ...parsed, status: "any" })).filter((entry) => !entry.host);
   const drift = await checkMarkdownCopies(entries, { files, fix: parsed.fix });
 
   if (parsed.json) {

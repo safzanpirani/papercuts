@@ -141,6 +141,34 @@ instead checks every entry that a given log holds, which covers hand-copied logs
 mirror does not know about. Add `--fix` to append the missing `Resolved` or
 `Hit again` bullet to each drifted copy.
 
+## Several machines
+
+`list`, `search`, `top`, `show` and the similar-entry check in `add` also read the
+logs of other machines, which lie in `~/.papercuts/peers/<machine>.jsonl`. Their
+entries carry `@machine` (`host` in JSON). The CLI itself never uses the network, so
+a machine that is off changes nothing here.
+
+`scripts/sync-peers` puts the logs there over ssh. Run it on one machine that reaches
+the others, for example every hour:
+
+```sh
+scripts/sync-peers max mac ampere    # this machine first, then the ssh names of the others
+```
+
+It fetches every log and then gives each machine the logs of the others. A machine
+that cannot be reached keeps its last copy until the next run. Every machine writes
+only its own log, so two machines never write the same file, and a copy replaces the
+old one only after it arrived whole.
+
+`resolve` and `bump` also work on another machine's entry: they add a row for it to
+this machine's log, and the other machines see it after the next run. Rows of one
+entry (same ID, time and message) are merged when they are read. The hits of all
+machines add up. A resolution on any machine closes the entry everywhere, and only a
+bump made after it reopens it.
+
+Only this machine's own entries go to the decision model. `check` without `--file`
+also looks at this machine's entries alone.
+
 Use `--file` or `PAPERCUTS_FILE` to override the per-project destination. Use
 `PAPERCUTS_GLOBAL_FILE` to relocate the cross-project mirror, or set it to
 `off` to disable mirroring. Papercuts always completes the primary Markdown append
@@ -181,7 +209,7 @@ as the Bun CLI. To compare them before switching, build with `mbx build --releas
 --locked` in `rs/` on the build host. From the project root run:
 
 ```sh
-PAPERCUTS_BIN="$PWD/rs/target/release/papercuts" bun test test/cli.test.ts test/native-parity.test.ts
+PAPERCUTS_BIN="$PWD/rs/target/release/papercuts" bun test test/cli.test.ts test/native-parity.test.ts test/peers.test.ts
 PAPERCUTS_BIN="$PWD/rs/target/release/papercuts" bun test/live-parity.ts /path/to/store-snapshot.jsonl
 ```
 

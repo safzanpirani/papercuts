@@ -37,7 +37,8 @@ List options:
 
 Entries go to PAPERCUTS.md at the enclosing Git root (or the current directory
 outside a Git project) and are mirrored to ~/.papercuts/global.jsonl, which
-`list`, `search`, `top`, `show`, `resolve`, and `bump` read. `search` keeps
+`list`, `search`, `top`, `show`, `resolve`, and `bump` read together with the
+other machines' logs in ~/.papercuts/peers (marked @machine). `search` keeps
 entries whose message, subject, tags, or directory contain every term
 (case-insensitive). Map a subject to the repo that owns it in
 ~/.papercuts/subjects.json ({"fleet": "/path/to/fleet"}) and --about also

@@ -87,6 +87,9 @@ pub fn show(o: &Options, e: &Json) {
         key(e, "directory"),
         key(e, "file")
     );
+    if let Some(host) = e["host"].as_str() {
+        println!("  machine:   {host}")
+    }
     let b = bits(e);
     if !b.is_empty() {
         println!("  tags:      {b}")
@@ -151,6 +154,9 @@ pub fn list(o: &Options, rows: &[Json]) {
         }
         if e["status"] == "resolved" {
             print!("  ✓resolved")
+        }
+        if let Some(host) = e["host"].as_str() {
+            print!("  @{host}")
         }
         println!(
             "\n  {}\n  {}\n",

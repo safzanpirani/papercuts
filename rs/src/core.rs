@@ -1,7 +1,7 @@
 //! Mirror format, text normalization, cross-project routing and entry creation.
 use super::*;
 use sha1::{Digest, Sha1};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 pub const TAGS: [&str; 18] = [
     "broken-link",
     "cleanup",
@@ -121,13 +121,94 @@ pub fn decode_record(line: &[u8]) -> Option<Json> {
     }
     Some(row)
 }
+/// Every papercut this machine knows: its own log merged with the copies of other machines' logs. Only
+/// this machine writes its log, so two machines never write one file; see `merge_rows` for how they agree.
 pub fn entries() -> Result<Vec<Json>> {
     let Some(p) = global() else { return Ok(vec![]) };
-    let contents = store::read(&p)?.unwrap_or_default();
-    Ok(contents
-        .lines()
+    let mut rows = decode_log(&store::read(&p)?.unwrap_or_default());
+    rows.extend(peers(&p));
+    Ok(merge(rows))
+}
+fn decode_log(text: &str) -> Vec<Json> {
+    text.lines()
         .filter_map(|l| decode_record(l.as_bytes()))
-        .collect())
+        .collect()
+}
+/// Other machines' logs, copied to `peers/<machine>.jsonl` beside the global log by scripts/sync-peers.
+/// A copy that cannot be read is left out: another machine's log never stops a command here.
+pub fn peers(global: &Path) -> Vec<Json> {
+    let dir = global.with_file_name("peers");
+    let mut machines = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.ok()?.file_name().into_string().ok())
+        .filter_map(|name| name.strip_suffix(".jsonl").map(str::to_owned))
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .collect::<Vec<_>>();
+    machines.sort();
+    let mut rows = vec![];
+    for machine in machines {
+        let text = store::read(&dir.join(format!("{machine}.jsonl")));
+        for mut row in decode_log(&text.ok().flatten().unwrap_or_default()) {
+            if row["host"].is_null() {
+                row["host"] = json!(machine)
+            }
+            rows.push(row)
+        }
+    }
+    rows
+}
+pub fn entry_key(e: &Json) -> [&str; 3] {
+    [key(e, "id"), key(e, "timestamp"), key(e, "message")]
+}
+/// One entry per papercut, in order of first appearance. A colliding short ID alone does not join two.
+pub fn merge(rows: Vec<Json>) -> Vec<Json> {
+    let mut at = HashMap::new();
+    let mut groups: Vec<Vec<Json>> = vec![];
+    for row in rows {
+        let i = *at
+            .entry(entry_key(&row).map(str::to_owned))
+            .or_insert(groups.len());
+        if i == groups.len() {
+            groups.push(vec![])
+        }
+        groups[i].push(row)
+    }
+    groups.into_iter().map(merge_rows).collect()
+}
+/// The state several machines' rows of one papercut add up to, whatever order they arrive in. A row counts
+/// the first hit plus the bumps made on its machine. A resolution on any machine closes the papercut; only
+/// a bump after it reopens it.
+fn merge_rows(mut rows: Vec<Json>) -> Json {
+    if rows.len() == 1 {
+        return rows.remove(0);
+    }
+    let text = |e: &Json, k: &str| e[k].as_str().unwrap_or("").to_owned();
+    let total = rows.iter().fold(1., |n, e| n + hits(e) - 1.);
+    let seen = rows.iter().map(|e| text(e, "lastSeen")).max().unwrap();
+    let closed = rows
+        .iter()
+        .filter(|e| e["status"] == "resolved")
+        .map(|e| (text(e, "resolvedAt"), text(e, "resolution")))
+        .reduce(|a, b| if a.0 >= b.0 { a } else { b })
+        .filter(|(at, _)| at.is_empty() || seen <= *at);
+    let mut merged = rows.swap_remove(0);
+    for k in ["resolvedAt", "resolution"] {
+        merged.as_object_mut().unwrap().shift_remove(k);
+    }
+    merged["occurrences"] = number(total);
+    if !seen.is_empty() {
+        merged["lastSeen"] = json!(seen)
+    }
+    merged["status"] = json!(if closed.is_some() { "resolved" } else { "open" });
+    if let Some((at, note)) = closed {
+        for (k, v) in [("resolvedAt", at), ("resolution", note)] {
+            if !v.is_empty() {
+                merged[k] = json!(v)
+            }
+        }
+    }
+    merged
 }
 /// The mirror holds what this machine logged. A PAPERCUTS.md synced from another
 /// machine can hold more, so an ID found only there is named with its line.
@@ -241,7 +322,8 @@ const DECIDE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decis
 /// The open entry Gemini Decision 2 judges to report the same friction, for the rewordings word overlap
 /// misses. Keys: one free Gemini key per line in PAPERCUTS_DECIDE_KEYS (default ~/.config/see/key); none,
 /// PAPERCUTS_DECIDE=0, a failure or a slow answer (8 s) all mean no answer. curl carries the request, the
-/// keys going through its config on stdin, never argv.
+/// keys going through its config on stdin, never argv. Only this machine's own entries go to Google; other
+/// machines' logs are matched by word overlap alone.
 pub fn same_friction<'a>(rows: &'a [Json], msg: &str, subj: Option<&str>) -> Option<&'a Json> {
     if identity::get("PAPERCUTS_DECIDE").as_deref() == Some("0") {
         return None;
@@ -255,7 +337,7 @@ pub fn same_friction<'a>(rows: &'a [Json], msg: &str, subj: Option<&str>) -> Opt
     let subj = subj.filter(|s| !s.is_empty());
     let mut scored: Vec<(usize, &Json)> = rows
         .iter()
-        .filter(|e| e["status"] == "open")
+        .filter(|e| e["status"] == "open" && e["host"].is_null())
         .map(|e| {
             let shared = a.intersection(&words(key(e, "message"))).count();
             (

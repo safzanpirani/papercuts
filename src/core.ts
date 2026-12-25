@@ -53,6 +53,8 @@ export interface Papercut {
   resolvedAt?: string;
   resolution?: string;
   file: string;
+  /** The machine that logged it, when that is not this one (see `readPeerEntries`). */
+  host?: string;
 }
 
 /**
@@ -352,26 +354,91 @@ export function resolveGlobalFile(environment: NodeJS.ProcessEnv = process.env):
   return join(environment.HOME?.trim() || homedir(), ".papercuts", "global.jsonl");
 }
 
+/**
+ * Every papercut this machine knows: its own log merged with the copies of other machines' logs. Only
+ * this machine writes its log, so two machines never write one file; see `mergeRows` for how they agree.
+ */
 export async function readGlobalEntries(
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<Papercut[]> {
   const globalFile = resolveGlobalFile(environment);
   if (!globalFile) return [];
 
-  let content: string;
+  let content = "";
   try {
     content = await readFile(globalFile, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  return mergeEntries([...parseGlobalEntries(content), ...(await readPeerEntries(globalFile))]);
+}
 
-  const entries: Papercut[] = [];
-  for (const line of content.split("\n")) {
-    const entry = parseGlobalEntry(line);
-    if (entry) entries.push(entry);
+function parseGlobalEntries(content: string): Papercut[] {
+  return content
+    .split("\n")
+    .map(parseGlobalEntry)
+    .filter((entry) => entry !== undefined);
+}
+
+/**
+ * Other machines' logs, copied to `peers/<machine>.jsonl` beside the global log by scripts/sync-peers.
+ * A copy that cannot be read is left out: another machine's log never stops a command here.
+ */
+async function readPeerEntries(globalFile: string): Promise<Papercut[]> {
+  const directory = join(dirname(globalFile), "peers");
+  const machines = (await readdir(directory).catch(() => []))
+    .filter((name) => /^[^.].*\.jsonl$/.test(name))
+    .map((name) => name.slice(0, -".jsonl".length))
+    .sort();
+  const logs = await Promise.all(
+    machines.map((machine) => readFile(join(directory, `${machine}.jsonl`), "utf8").catch(() => "")),
+  );
+  return logs.flatMap((content, index) =>
+    parseGlobalEntries(content).map((entry) => ({ ...entry, host: entry.host ?? machines[index] })));
+}
+
+/** One entry per papercut, in order of first appearance. A colliding short ID alone does not join two. */
+function mergeEntries(rows: Papercut[]): Papercut[] {
+  const groups = new Map<string, Papercut[]>();
+  for (const row of rows) {
+    const key = entryKey(row);
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
   }
-  return entries;
+  return [...groups.values()].map((group) => (group.length === 1 ? group[0]! : mergeRows(group)));
+}
+
+function entryKey(entry: Papercut): string {
+  return `${entry.id}\n${entry.timestamp}\n${entry.message}`;
+}
+
+/**
+ * The state several machines' rows of one papercut add up to, whatever order they arrive in. A row counts
+ * the first hit plus the bumps made on its machine. A resolution on any machine closes the papercut; only
+ * a bump after it reopens it.
+ */
+function mergeRows(rows: Papercut[]): Papercut {
+  const merged = without(rows[0]!, ["resolvedAt", "resolution"]);
+  merged.occurrences = rows.reduce((total, row) => total + row.occurrences - 1, 1);
+  const lastSeen = rows.reduce((latest, row) => ((row.lastSeen ?? "") > latest ? row.lastSeen! : latest), "");
+  if (lastSeen) merged.lastSeen = lastSeen;
+  const closed = rows
+    .filter((row) => row.status === "resolved")
+    .reduce<Papercut | undefined>((a, b) => (a && (a.resolvedAt ?? "") >= (b.resolvedAt ?? "") ? a : b), undefined);
+  const reopened = closed?.resolvedAt !== undefined && lastSeen > closed.resolvedAt;
+  merged.status = closed && !reopened ? "resolved" : "open";
+  if (closed && !reopened) {
+    if (closed.resolvedAt) merged.resolvedAt = closed.resolvedAt;
+    if (closed.resolution) merged.resolution = closed.resolution;
+  }
+  return merged;
+}
+
+function without(entry: Papercut, keys: (keyof Papercut)[]): Papercut {
+  const copy = { ...entry };
+  for (const key of keys) delete copy[key];
+  return copy;
 }
 
 function parseGlobalEntry(line: string): Papercut | undefined {
@@ -651,6 +718,7 @@ const DECIDE_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
  * The open entry Gemini Decision 2 judges to report the same friction, for the rewordings word overlap
  * misses. Keys: one free Gemini key per line in PAPERCUTS_DECIDE_KEYS (default ~/.config/see/key); none,
  * PAPERCUTS_DECIDE=0, a failure or a slow answer (8 s) all mean no answer. The native CLI does the same.
+ * Only this machine's own entries go to Google; other machines' logs are matched by word overlap alone.
  */
 export async function sameFriction(
   entries: Papercut[],
@@ -667,7 +735,7 @@ export async function sameFriction(
   const words = significantWords(candidate.message);
   const subject = candidate.about || undefined;
   const candidates = entries
-    .filter((entry) => entry.status === "open")
+    .filter((entry) => entry.status === "open" && !entry.host)
     .map((entry) => {
       const shared = [...significantWords(entry.message)].filter((word) => words.has(word)).length;
       return { entry, score: shared + (subject && entry.about === subject ? 3 : 0) };
@@ -796,14 +864,16 @@ export function markdownStatus(
 
 /**
  * Every Markdown log that should hold a copy of the entry: the file it was
- * written to and the subject repo's log from ~/.papercuts/subjects.json.
+ * written to and the subject repo's log from ~/.papercuts/subjects.json. An
+ * entry from another machine names paths there, so only logs found here count.
  */
 export async function markdownCopies(
   entry: Papercut,
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<string[]> {
   const subjectFile = await subjectLogFile(entry.about, environment);
-  return [...new Set([entry.file, subjectFile].filter((file): file is string => !!file).map((file) => resolve(file)))];
+  const files = [...new Set([entry.file, subjectFile].filter((file): file is string => !!file).map((file) => resolve(file)))];
+  return entry.host ? files.filter((file) => existsSync(file)) : files;
 }
 
 export interface LifecycleOptions {
@@ -843,7 +913,7 @@ export function findPapercut(entries: Papercut[], id: string): Papercut {
 
 async function updateEntry(
   id: string,
-  apply: (entry: Papercut) => { entry: Papercut; bullets: string[] },
+  apply: (row: Papercut, entry: Papercut) => { row: Papercut; bullet: (entry: Papercut) => string },
   options: LifecycleOptions,
 ): Promise<LifecycleResult> {
   const environment = options.environment ?? process.env;
@@ -854,17 +924,28 @@ async function updateEntry(
       if (e.code !== "ENOENT") throw e;
       return Buffer.alloc(0);
     });
-    const matches: Papercut[] = [];
-    let start = 0, end = 0;
+    const own: { row: Papercut; start: number; end: number }[] = [];
     for (let at = 0; at < bytes.length;) {
       const lf = bytes.indexOf(10, at);
       const next = lf < 0 ? bytes.length : lf;
       const stop = next > at && bytes[next - 1] === 13 ? next - 1 : next;
       const row = parseGlobalEntry(bytes.toString("utf8", at, stop));
-      if (row?.id.startsWith(id)) { matches.push(row); start = at; end = stop; }
+      if (row?.id.startsWith(id)) own.push({ row, start: at, end: stop });
       at = next + 1;
     }
-    return { bytes, start, end, target: findPapercut(matches, id) };
+    const peers = (await readPeerEntries(globalFile)).filter((row) => row.id.startsWith(id));
+    const target = findPapercut(mergeEntries([...own.map(({ row }) => row), ...peers]), id);
+    const key = entryKey(target);
+    const logged = own.find(({ row }) => entryKey(row) === key);
+    return {
+      target,
+      peers: peers.filter((row) => entryKey(row) === key),
+      // The first change to another machine's papercut adds a row here, without that machine's bumps.
+      row: logged?.row ?? { ...without(target, ["lastSeen", "resolvedAt", "resolution"]), status: "open" as const, occurrences: 1 },
+      publish: (row: Papercut) => logged
+        ? Buffer.concat([bytes.subarray(0, logged.start), Buffer.from(JSON.stringify(row)), bytes.subarray(logged.end)])
+        : Buffer.concat([bytes, Buffer.from(`${bytes.length && bytes.at(-1) !== 10 ? "\n" : ""}${JSON.stringify(row)}\n`)]),
+    };
   };
   while (true) {
     // Discover destinations, then re-read lifecycle state under the full lock set.
@@ -877,20 +958,22 @@ async function updateEntry(
     const collision=byKey.get(destinationKey(globalPath));
     if (collision !== undefined && await sameDestination(collision,globalPath)) throw new Error("global mirror cannot also be a Markdown log");
     const result = await withFileLocks([globalPath, ...files], async () => {
-      const { bytes, start, end, target } = await readTarget();
+      const { target, peers, row, publish } = await readTarget();
       const currentRequested = options.files ?? await markdownCopies(target, environment);
       const currentFiles = await uniqueFiles(await Promise.all(currentRequested.map(file => destinationPath(file))));
       // Replacements or changed subject mappings must not acquire locks out of order.
       if (currentFiles.size !== byKey.size) return undefined;
       for (const [key,path] of currentFiles) {const previous=byKey.get(key); if (previous===undefined || !await sameDestination(previous,path)) return undefined;}
-      const { entry, bullets } = apply(target);
+      const change = apply(row, target);
+      const entry = mergeEntries([change.row, ...peers])[0]!;
+      const bullets = [change.bullet(entry)];
       const annotated: string[] = [];
       const missed: string[] = [];
       const changes: { file: string; before: string; after: string }[] = [];
       for (const file of files) {
         const reported = resolve(requested[destinations.indexOf(file)]!);
         const before = await readMarkdown(file);
-        const after = before === undefined || !bullets.length ? undefined : annotatedMarkdown(before, entry, bullets);
+        const after = before === undefined ? undefined : annotatedMarkdown(before, entry, bullets);
         if (after === undefined) missed.push(reported);
         else {
           annotated.push(reported);
@@ -904,7 +987,7 @@ async function updateEntry(
           await atomicWrite(change.file, change.after);
           published.push(change);
         }
-        await atomicWrite(globalFile, Buffer.concat([bytes.subarray(0,start), Buffer.from(JSON.stringify(entry)), bytes.subarray(end)]));
+        await atomicWrite(globalFile, publish(change.row));
       } catch (error) {
         const failures: unknown[] = [error];
         for (const change of published.reverse()) {
@@ -938,12 +1021,12 @@ export async function resolvePapercut(
   const resolvedAt = (options.now ?? new Date()).toISOString();
   return updateEntry(
     id,
-    (entry) => {
+    (row, entry) => {
       if (entry.status === "resolved") throw new Error(`papercut ${entry.id} is already resolved`);
       const note = options.note?.trim();
       return {
-        entry: { ...entry, status: "resolved", resolvedAt, resolution: note },
-        bullets: [resolutionBullet(resolvedAt, note)],
+        row: { ...row, status: "resolved", resolvedAt, resolution: note },
+        bullet: () => resolutionBullet(resolvedAt, note),
       };
     },
     options,
@@ -957,9 +1040,9 @@ export async function bumpPapercut(
   const lastSeen = (options.now ?? new Date()).toISOString();
   return updateEntry(
     id,
-    (entry) => ({
-      entry: { ...entry, occurrences: entry.occurrences + 1, lastSeen, status: "open", resolvedAt: undefined, resolution: undefined },
-      bullets: [hitAgainBullet(lastSeen, entry.occurrences + 1)],
+    (row) => ({
+      row: { ...without(row, ["resolvedAt", "resolution"]), occurrences: row.occurrences + 1, lastSeen, status: "open" },
+      bullet: (entry) => hitAgainBullet(lastSeen, entry.occurrences),
     }),
     options,
   );
