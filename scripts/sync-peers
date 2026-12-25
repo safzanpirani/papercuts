@@ -15,6 +15,9 @@ for name in "$@"; do
 done
 self=$1
 shift
+for machine in "$@"; do
+  [ "$machine" != "$self" ] || { echo "sync-peers: $self is not a peer" >&2; exit 2; }
+done
 
 store=$HOME/.papercuts
 peers=$store/peers
@@ -22,26 +25,34 @@ new=.new-$$
 mkdir -p "$peers" || exit 1
 trap 'rm -f "$peers"/*"$new"' EXIT
 remote() { ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$@"; }
+receive() {
+  local size
+  read -r size && [[ $size =~ ^[0-9]+$ ]] && cat >"$1" && [ "$(wc -c <"$1")" -eq "$size" ]
+}
 
 status=0
 reached=
 for machine in "$@"; do
-  # A machine without a log yet answers with an empty one.
-  remote "$machine" 'cd ~/.papercuts 2>/dev/null && [ -e global.jsonl ] || exit 0; cat global.jsonl' \
-    >"$peers/$machine$new" </dev/null
-  code=$?
-  if [ $code -eq 255 ]; then
+  # Check downloads too: ssh may report success even when its stdout was cut short.
+  # A concurrent append or replacement that changes the size waits for the next sync.
+  remote "$machine" 'log=$HOME/.papercuts/global.jsonl; [ -e "$log" ] || exit 3;
+    wc -c <"$log" && cat "$log"' </dev/null | receive "$peers/$machine$new"
+  codes=("${PIPESTATUS[@]}")
+  if [ "${codes[0]}" -eq 255 ]; then
     echo "sync-peers: $machine cannot be reached; its last copy stays"
-  elif [ $code -ne 0 ]; then
-    echo "sync-peers: reading the log on $machine failed ($code)" >&2
+  elif [ "${codes[0]}" -eq 3 ]; then
+    # A new machine can receive logs before it has written its first entry.
+    reached="$reached $machine"
+  elif [ "${codes[0]}" -ne 0 ] || [ "${codes[1]}" -ne 0 ]; then
+    echo "sync-peers: reading the log on $machine failed (ssh ${codes[0]}, copy ${codes[1]})" >&2
     status=1
   else
-    cmp -s "$peers/$machine$new" "$peers/$machine.jsonl" || mv -f "$peers/$machine$new" "$peers/$machine.jsonl"
+    cmp -s "$peers/$machine$new" "$peers/$machine.jsonl" || mv -f "$peers/$machine$new" "$peers/$machine.jsonl" || exit 1
     reached="$reached $machine"
   fi
 done
 
-if [ -e "$store/global.jsonl" ]; then cp "$store/global.jsonl" "$peers/$self$new" || exit 1; else : >"$peers/$self$new"; fi
+if [ -e "$store/global.jsonl" ]; then cp "$store/global.jsonl" "$peers/$self$new" || exit 1; fi
 for machine in $reached; do
   for name in "$self" "$@"; do
     [ "$name" != "$machine" ] || continue
@@ -49,8 +60,9 @@ for machine in $reached; do
     [ "$name" != "$self" ] || log=$peers/$self$new
     [ -e "$log" ] || continue
     # ssh can end early with a clean end of input, so the other side counts the bytes before it swaps.
+    size=$(wc -c <"$log") || exit 1
     remote "$machine" "umask 077; mkdir -p ~/.papercuts/peers && cd ~/.papercuts/peers && cat >$name$new &&
-      if [ \$(wc -c <$name$new) -eq $(($(wc -c <"$log"))) ]; then
+      if [ \$(wc -c <$name$new) -eq $size ]; then
         if cmp -s $name$new $name.jsonl; then rm $name$new; else mv -f $name$new $name.jsonl; fi
       else rm -f $name$new; exit 1; fi" <"$log" || {
       echo "sync-peers: giving $machine the log of $name failed" >&2

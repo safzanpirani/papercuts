@@ -4,6 +4,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readGlobalEntries, writeGlobalEntries } from "../src/core.ts";
 
 const clis: [string, string[]][] = [["bun", [process.execPath, "--no-env-file", join(import.meta.dir, "../src/cli.ts")]]];
 if (process.env.PAPERCUTS_BIN) clis.push(["native", [process.env.PAPERCUTS_BIN]]);
@@ -66,6 +67,19 @@ function run(cli: string[], home: string, ...args: string[]): string {
 const rows = (cli: string[], home: string, ...args: string[]): Row[] =>
   JSON.parse(run(cli, home, "list", "--all", "--any-status", "--limit", "0", "--json", ...args));
 
+test("replacing the local mirror never folds peer rows or their bumps into it", async () => {
+  const own = jsonl(row("aaaaaa", "same"));
+  const HOME = machine(newRoot(), "max", own, {
+    air: jsonl(row("aaaaaa", "same", { occurrences: 3 }), row("bbbbbb", "peer only")),
+  });
+  const entries = await readGlobalEntries({ HOME });
+  expect(entries.map(({ occurrences }) => occurrences)).toEqual([3, 1]);
+  for (const entry of entries) {
+    await expect(writeGlobalEntries([entry], { HOME })).rejects.toThrow("merged peer entries");
+  }
+  expect(readFileSync(join(HOME, ".papercuts/global.jsonl"), "utf8")).toBe(own);
+});
+
 for (const [name, cli] of clis) {
   describe(`${name} CLI with other machines' logs`, () => {
     test("shows, searches and counts every machine's papercuts", () => {
@@ -105,6 +119,9 @@ for (const [name, cli] of clis) {
         const home = machine(newRoot(), "max", jsonl(row("aaaaaa", "same", own)), { air: jsonl(row("aaaaaa", "same", peer)) });
         return rows(cli, home)[0]!;
       };
+      const withoutNote = { status: "resolved", resolvedAt: closed.resolvedAt };
+      expect(state(withoutNote, closed)).toMatchObject(closed);
+      expect(state(closed, withoutNote)).toMatchObject(closed);
       for (const [own, peer] of [[{}, closed], [closed, {}], [bumped("2026-02-01T00:00:00.000Z"), closed], [closed, bumped("2026-02-02T00:00:00.000Z")]])
         expect(state(own!, peer!)).toMatchObject(closed);
       for (const [own, peer] of [[bumped("2026-02-03T00:00:00.000Z"), closed], [closed, bumped("2026-02-03T00:00:00.000Z")]]) {
@@ -192,6 +209,23 @@ HOME="${root}/$host" exec sh -c "$1"
     });
   const peers = (root: string, name: string) => readdirSync(join(root, name, ".papercuts/peers")).sort();
 
+  test("paths with spaces work and a new peer without a log receives the local log", () => {
+    const root = join(newRoot(), "two words");
+    const own = jsonl(row("aaaaaa", "local"));
+    machine(root, "max", own);
+    mkdirSync(join(root, "air"));
+    const bin = fakeSsh(root);
+    expect(sync(root, bin).exitCode).toBe(0);
+    expect(readFileSync(join(root, "air/.papercuts/peers/max.jsonl"), "utf8")).toBe(own);
+    expect(peers(root, "max")).toEqual([]);
+    for (const peer of ["max", "air;bad", "-oProxyCommand=bad", "../air"]) {
+      const r = Bun.spawnSync([join(import.meta.dir, "../scripts/sync-peers"), "max", peer], {
+        env: { HOME: join(root, "max"), PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(r.exitCode).toBe(2);
+    }
+  });
+
   test("every machine ends with all papercuts, also when two of them wrote at once", () => {
     const root = newRoot();
     const own = { max: "aaaaaa", air: "bbbbbb", ampere: "cccccc" };
@@ -222,6 +256,17 @@ HOME="${root}/$host" exec sh -c "$1"
     expect([r.exitCode, r.stdout.toString()]).toEqual([0, "sync-peers: air cannot be reached; its last copy stays\nsync-peers: exchanged with ampere\n"]);
     expect(rows(clis[0]![1], join(root, "ampere")).map((e) => e.id).sort()).toEqual(["aaaaaa", "bbbbbb", "cccccc"]);
     expect(peers(root, "max")).toEqual(["air.jsonl", "ampere.jsonl"]);
+  });
+
+  test("a short download with a successful ssh exit preserves the last resolution", () => {
+    const root = newRoot();
+    const previous = jsonl(row("bbbbbb", "air", { status: "resolved", resolvedAt: "2026-02-01T00:00:00.000Z" }));
+    machine(root, "max", "", { air: previous });
+    machine(root, "air", previous + jsonl(row("cccccc", "new")));
+    const r = sync(root, fakeSsh(root, `HOME="${root}/$host" sh -c "$1" | head -c 50; exit 0`));
+    expect(r.exitCode).toBe(1);
+    expect(readFileSync(join(root, "max/.papercuts/peers/air.jsonl"), "utf8")).toBe(previous);
+    expect(peers(root, "max")).toEqual(["air.jsonl"]);
   });
 
   test("a transfer cut short never replaces a whole copy", () => {

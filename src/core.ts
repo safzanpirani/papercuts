@@ -425,7 +425,11 @@ function mergeRows(rows: Papercut[]): Papercut {
   if (lastSeen) merged.lastSeen = lastSeen;
   const closed = rows
     .filter((row) => row.status === "resolved")
-    .reduce<Papercut | undefined>((a, b) => (a && (a.resolvedAt ?? "") >= (b.resolvedAt ?? "") ? a : b), undefined);
+    .reduce<Papercut | undefined>((a, b) => {
+      if (!a || (b.resolvedAt ?? "") > (a.resolvedAt ?? "")) return b;
+      // A simultaneous resolution must pick the same note on both machines.
+      return b.resolvedAt === a.resolvedAt && (b.resolution ?? "") > (a.resolution ?? "") ? b : a;
+    }, undefined);
   const reopened = closed?.resolvedAt !== undefined && lastSeen > closed.resolvedAt;
   merged.status = closed && !reopened ? "resolved" : "open";
   if (closed && !reopened) {
@@ -657,7 +661,14 @@ export async function writeGlobalEntries(
 ): Promise<void> {
   const globalFile = resolveGlobalFile(environment);
   if (!globalFile) throw new Error("global mirror is disabled; nothing to update");
-  await withFileLocks([globalFile], () => atomicWrite(globalFile, globalContent(entries)));
+  await withFileLocks([globalFile], async () => {
+    // A merged local row has no host either, but saving its totals would count peer bumps twice.
+    const peers = new Set((await readPeerEntries(globalFile)).map(entryKey));
+    if (entries.some((entry) => entry.host || peers.has(entryKey(entry)))) {
+      throw new Error("cannot replace the local mirror with merged peer entries");
+    }
+    await atomicWrite(globalFile, globalContent(entries));
+  });
 }
 
 const STOPWORDS = new Set(

@@ -190,7 +190,11 @@ fn merge_rows(mut rows: Vec<Json>) -> Json {
         .iter()
         .filter(|e| e["status"] == "resolved")
         .map(|e| (text(e, "resolvedAt"), text(e, "resolution")))
-        .reduce(|a, b| if a.0 >= b.0 { a } else { b })
+        // Break ties by note in JavaScript string order, independent of the reader's machine.
+        .max_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.encode_utf16().cmp(b.1.encode_utf16()))
+        })
         .filter(|(at, _)| at.is_empty() || seen <= *at);
     let mut merged = rows.swap_remove(0);
     for k in ["resolvedAt", "resolution"] {
