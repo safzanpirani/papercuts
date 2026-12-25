@@ -104,6 +104,23 @@ test("search filters entries by text instead of logging `search <terms>` as a ne
   expect(await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8")).toBe(mirror);
 });
 
+test("a lone unknown word is a mistyped command, never a new papercut", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
+  directories.push(root);
+  const environment = { HOME: root, PAPERCUTS_AGENT: "test-agent", PAPERCUTS_MODEL_ID: "test-model", PAPERCUTS_DECIDE: "0" };
+
+  for (const args of [["stats"], ["stats", "--json"], ["-b", "fleet", "lst"]]) {
+    const result = await run(root, environment, ...args);
+    const word = args.find((arg) => arg === "stats" || arg === "lst")!;
+    expect([result.code, result.stdout]).toEqual([1, ""]);
+    expect(result.stderr).toContain(`unknown command \`${word}\` (see \`papercuts --help\`); \`papercuts add ${word}\` logs the word itself`);
+  }
+  expect((await run(root, environment, "list", "--all")).stdout).toContain("No open papercuts");
+
+  for (const args of [["add", "stats"], ["fleet hangs"], ["fleet", "hangs"]]) expect((await run(root, environment, ...args)).code).toBe(0);
+  expect((await run(root, environment, "stats", "--help")).stdout).toContain("Usage:");
+});
+
 test("an ID that only a synced PAPERCUTS.md holds is reported with its place", async () => {
   const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
   directories.push(root);

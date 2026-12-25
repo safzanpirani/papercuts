@@ -87,26 +87,24 @@ impl Options {
     fn read() -> Result<Self> {
         let mut it = env::args().skip(1).peekable();
         it.next_if(|s| s == "--");
-        let verb = it
-            .next_if(|s| {
-                matches!(
-                    s.as_str(),
-                    "add"
-                        | "path"
-                        | "list"
-                        | "search"
-                        | "top"
-                        | "show"
-                        | "resolve"
-                        | "bump"
-                        | "check"
-                        | "tags"
-                        | "help"
-                )
-            })
-            .unwrap_or_else(|| "add".into());
+        let named = it.next_if(|s| {
+            matches!(
+                s.as_str(),
+                "add"
+                    | "path"
+                    | "list"
+                    | "search"
+                    | "top"
+                    | "show"
+                    | "resolve"
+                    | "bump"
+                    | "check"
+                    | "tags"
+                    | "help"
+            )
+        });
         let mut o = Options {
-            verb,
+            verb: named.clone().unwrap_or_else(|| "add".into()),
             ..Default::default()
         };
         if o.verb == "help" {
@@ -154,6 +152,13 @@ impl Options {
                 _ if a.starts_with('-') => return Err(format!("unknown option: {a}").into()),
                 _ => o.terms.push(a),
             }
+        }
+        // A lone word without `add` is a mistyped command (`papercuts stats`), not a friction report.
+        if let (None, "add", [word]) = (&named, o.verb.as_str(), o.terms.as_slice())
+            && !word.is_empty()
+            && !word.contains(char::is_whitespace)
+        {
+            return Err(format!("unknown command `{word}` (see `papercuts --help`); `papercuts add {word}` logs the word itself").into());
         }
         Ok(o)
     }

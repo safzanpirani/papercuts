@@ -113,7 +113,8 @@ function parseArgs(argv: string[]): ParsedArgs {
   };
   const message: string[] = [];
 
-  if (args[0] && COMMANDS.has(args[0])) parsed.command = args.shift() as Command;
+  const named = args[0] !== undefined && COMMANDS.has(args[0]);
+  if (named) parsed.command = args.shift() as Command;
   if (parsed.command === "help") return parsed;
 
   let positionalOnly = false;
@@ -195,6 +196,10 @@ function parseArgs(argv: string[]): ParsedArgs {
   }
 
   parsed.message = message.join(" ").trim();
+  // A lone word without `add` is a mistyped command (`papercuts stats`), not a friction report.
+  if (!named && message.length === 1 && /^\S+$/.test(message[0]!)) {
+    fail(`unknown command \`${message[0]}\` (see \`papercuts --help\`); \`papercuts add ${message[0]}\` logs the word itself`);
+  }
   return parsed;
 }
 

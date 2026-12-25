@@ -28,6 +28,8 @@ Use this for missed or dead-end tool calls, broken links, confusing or undocumen
 - `papercuts resolve <id> --note "<what fixed it>"` closes one after the underlying friction is gone. Do this when you fix something a papercut described; otherwise the log only grows and open friction becomes indistinguishable from fixed friction. It annotates every known Markdown copy; use `--file <path>` for a moved log or a worktree, and `--global-only` to leave Markdown untouched.
 - `papercuts check [--all | --file <path>] [--fix]` finds Markdown copies whose status drifted from the global mirror.
 
+The list covers all of the owner's machines. Entries from another machine are marked `@<machine>` and can be up to an hour old; `resolve` and `bump` work on them too, and the other machines see that after the next hourly sync. A lone unknown word such as `papercuts stats` is an error, not a new entry.
+
 Do not use `PAPERCUTS.md` as a substitute for a real bug report, tracked work, or the final account of what was accomplished. Never include secrets, tokens, private user data, or raw credentials.
 
 The CLI writes to `PAPERCUTS.md` at the enclosing Git root and records a short ID, timestamp, invocation directory, subject, agent runtime, and exact model ID. If `papercuts` is unavailable, continue the task and briefly report that the logging tool is not installed; do not create a different log format by hand.
