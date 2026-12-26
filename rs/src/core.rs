@@ -263,7 +263,12 @@ pub fn subject(e: &Json) -> Option<PathBuf> {
     let s = e["about"].as_str().filter(|s| !s.is_empty())?;
     let map: Json =
         serde_json::from_slice(&fs::read(home().join(".papercuts/subjects.json")).ok()?).ok()?;
-    let p = map[s].as_str()?.trim();
+    // `about` is normalized; the keys are as someone typed them.
+    let p = match &map[s] {
+        Json::Null => map.as_object()?.iter().find(|(k, _)| about(k) == s)?.1,
+        p => p,
+    };
+    let p = p.as_str()?.trim();
     (!p.is_empty()).then(|| absolute(Path::new(p)).join("PAPERCUTS.md"))
 }
 fn format_entry(e: &Json) -> String {

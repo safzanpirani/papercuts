@@ -1206,7 +1206,9 @@ async function subjectLogFile(
   const mapFile = join(environment.HOME?.trim() || homedir(), ".papercuts", "subjects.json");
   try {
     const map = JSON.parse(await readFile(mapFile, "utf8")) as Record<string, string>;
-    const directory = map[about]?.trim();
+    // `about` is normalized; the keys are as someone typed them.
+    const path = map[about] ?? Object.entries(map).find(([name]) => normalizeAbout(name) === about)?.[1];
+    const directory = path?.trim();
     return directory ? join(resolve(directory), LOG_NAME) : undefined;
   } catch {
     return undefined;

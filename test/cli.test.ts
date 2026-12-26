@@ -319,3 +319,22 @@ test("an entry added to a log without a final newline gets its own heading, whic
     expect(JSON.parse((await run(root, environment, "bump", id, "--json")).stdout)).toMatchObject({ annotated: [environment.PAPERCUTS_FILE], missed: [] });
   }
 });
+
+test("subjects.json keys match a subject in any spelling that --about accepts", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "papercuts-cli-")));
+  directories.push(root);
+  const environment = { HOME: root, PAPERCUTS_FILE: join(root, "PAPERCUTS.md"), PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"), PAPERCUTS_DECIDE: "0" };
+  const repo = (name: string) => join(root, "repos", name);
+  await mkdir(join(root, ".papercuts"));
+  // The exact key wins over another spelling of it.
+  await writeFile(join(root, ".papercuts", "subjects.json"),
+    JSON.stringify({ Fleet: repo("fleet"), My_Tool: repo("my-tool"), "SEE": repo("other"), see: repo("see") }));
+
+  for (const [about, name] of [["Fleet", "fleet"], ["my tool", "my-tool"], ["see", "see"]] as const) {
+    const { id } = JSON.parse((await run(root, environment, "add", "--json", "-b", about, "some friction")).stdout) as { id: string };
+    const copy = join(repo(name), "PAPERCUTS.md");
+    expect(await readFile(copy, "utf8")).toContain(`## ${id} · `);
+    expect(JSON.parse((await run(root, environment, "bump", id, "--json")).stdout)).toMatchObject({ annotated: [environment.PAPERCUTS_FILE, copy] });
+  }
+  expect(existsSync(repo("other"))).toBe(false);
+});
