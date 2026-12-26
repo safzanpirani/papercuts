@@ -220,8 +220,14 @@ pub fn update(ids: &[String], o: &Options) -> Result<Vec<Json>> {
         if store::contains_destination(files.iter().map(|(p, _)| p), &g)? {
             return Err("global mirror cannot also be a Markdown log".into());
         }
+        // A copy whose folder is gone counts as missed; locking it would create the folder again.
+        let locked: Vec<PathBuf> = files
+            .iter()
+            .map(|(p, _)| p.clone())
+            .filter(|p| p.parent().is_some_and(Path::exists))
+            .collect();
         let mut paths = vec![g];
-        paths.extend(files.iter().map(|(p, _)| p.clone()));
+        paths.extend(locked.iter().cloned());
         let result = store::with(&paths, || {
             let (mut data, targets) = batch(&mirror, ids)?;
             let fresh = all_files(&targets)?;
@@ -289,7 +295,8 @@ pub fn update(ids: &[String], o: &Options) -> Result<Vec<Json>> {
                         } else {
                             missed.push(reported);
                         }
-                    } else if let Some(before) = store::read(&p)?
+                    } else if store::contains_destination(&locked, &p)?
+                        && let Some(before) = store::read(&p)?
                         && let Some((at, _)) = section(&before, e)
                     {
                         let after = annotate(&before, at, &b);

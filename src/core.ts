@@ -978,7 +978,9 @@ export async function updatePapercuts(
     const globalPath = await destinationPath(globalFile);
     const collision=byKey.get(destinationKey(globalPath));
     if (collision !== undefined && await sameDestination(collision,globalPath)) throw new Error("global mirror cannot also be a Markdown log");
-    const result = await withFileLocks([globalPath, ...files], async () => {
+    // A copy whose folder is gone counts as missed; locking it would create the folder again.
+    const locked = files.filter((file) => existsSync(dirname(file)));
+    const result = await withFileLocks([globalPath, ...locked], async () => {
       const { bytes, targets, files: currentFiles } = await readBatch();
       // Replacements or changed subject mappings must not acquire locks out of order.
       if (currentFiles.size !== byKey.size) return undefined;
@@ -1002,7 +1004,7 @@ export async function updatePapercuts(
           const file = byKey.get(key)!;
           const reported = resolve(requested[destinations.indexOf(path)]!);
           const pending = changes.get(key);
-          const before = pending?.after ?? await readMarkdown(file);
+          const before = pending?.after ?? (locked.includes(file) ? await readMarkdown(file) : undefined);
           const after = before === undefined ? undefined : annotatedMarkdown(before, entry, [bullet]);
           if (after === undefined) missed.push(reported);
           else {

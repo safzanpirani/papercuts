@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -285,4 +286,22 @@ test("without --all, entries of a repository nested in this one stay out, those 
   for (const all of [await listed(root), await listed(project, "--all")]) {
     expect(all).toEqual(["pkg", "submodule/src", "clone", "worktree"]);
   }
+});
+
+test("bump and resolve report the copy of a deleted project as missed, without making its folder again", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "papercuts-cli-")));
+  directories.push(root);
+  const environment = { HOME: root, PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"), PAPERCUTS_DECIDE: "0" };
+  const project = join(root, "gone", "project");
+  await mkdir(join(project, ".git"), { recursive: true });
+  const { id, file } = JSON.parse((await run(project, environment, "add", "--json", "some friction")).stdout) as { id: string; file: string };
+  await rm(join(root, "gone"), { recursive: true });
+
+  for (const [verb, status] of [["bump", "open"], ["resolve", "resolved"]] as const) {
+    const result = await run(root, environment, verb, id, "--json");
+    expect([result.code, result.stderr]).toEqual([0, ""]);
+    expect(JSON.parse(result.stdout)).toMatchObject({ entry: { status, occurrences: 2 }, annotated: [], missed: [file] });
+    expect(existsSync(join(root, "gone"))).toBe(false);
+  }
+  expect(JSON.parse(await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8"))).toMatchObject({ id, status: "resolved", occurrences: 2 });
 });
