@@ -16,13 +16,20 @@ pub fn select(o: &Options, cwd: &Path, mut rows: Vec<Json>, any: bool) -> Result
         .transpose()?;
     let project = root(cwd).to_string_lossy();
     let child = format!("{project}{}", std::path::MAIN_SEPARATOR);
+    // A submodule or other repository inside this one is its own project; a linked worktree is not.
+    let nested = |e: &Json| {
+        let own = project_of(e);
+        own != root(cwd)
+            && root(cwd).join(".git").exists()
+            && !fs::read_to_string(own.join(".git")).is_ok_and(|s| s.contains("/worktrees/"))
+    };
     let want = o.status.as_deref().unwrap_or("open");
     let subj = o.about.as_deref().filter(|s| !s.is_empty()).map(about);
     let query = o.terms.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
     let wanted = o.tags.iter().map(|t| tag(t)).collect::<Vec<_>>();
     rows.retain(|e| {
         let dir = key(e, "directory");
-        if !o.all && dir != project && !dir.starts_with(&child)
+        if !o.all && (dir != project && !dir.starts_with(&child) || nested(e))
             || !any && want != "any" && e["status"] != want
             || o.agent
                 .as_deref()

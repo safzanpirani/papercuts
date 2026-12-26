@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-import { resolve, sep } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import {
   CANONICAL_TAGS,
   canonicalTag,
@@ -208,9 +209,17 @@ async function readPipedMessage(): Promise<string> {
   return (await Bun.stdin.text()).trim();
 }
 
+/** A submodule or other repository inside this one is its own project; a linked worktree is not. */
+function isNestedProject(entry: Papercut, projectRoot: string): boolean {
+  const own = findProjectOf(entry);
+  if (own === projectRoot || !existsSync(join(projectRoot, ".git"))) return false;
+  try { return !readFileSync(join(own, ".git"), "utf8").includes("/worktrees/"); } catch { return true; }
+}
+
 function matchesFilters(entry: Papercut, parsed: ParsedArgs, projectRoot: string, since?: Date): boolean {
-  if (!parsed.all && entry.directory !== projectRoot && !entry.directory.startsWith(projectRoot + sep)) {
-    return false;
+  if (!parsed.all) {
+    if (entry.directory !== projectRoot && !entry.directory.startsWith(projectRoot + sep)) return false;
+    if (isNestedProject(entry, projectRoot)) return false;
   }
   const status = parsed.status ?? "open";
   if (status !== "any" && entry.status !== status) return false;

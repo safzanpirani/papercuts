@@ -264,3 +264,25 @@ test("top project counts a Git project once, whatever subdirectory an entry was 
   expect(top[0]).toEqual({ project, entries: 3, hits: 3 } as never);
   expect(top.slice(1).map((row) => row.project).sort()).toEqual([root, foreign].sort());
 });
+
+test("without --all, entries of a repository nested in this one stay out, those of a worktree or plain folder do not", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "papercuts-cli-")));
+  directories.push(root);
+  const environment = { HOME: root, PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"), PAPERCUTS_DECIDE: "0" };
+  const project = join(root, "project");
+  for (const name of [".git", "pkg", "submodule/src", "clone/.git", "worktree"]) await mkdir(join(project, name), { recursive: true });
+  await writeFile(join(project, "submodule/.git"), "gitdir: ../.git/modules/submodule\n");
+  await writeFile(join(project, "worktree/.git"), `gitdir: ${project}/.git/worktrees/worktree\n`);
+  for (const name of ["pkg", "submodule/src", "clone", "worktree"]) {
+    expect((await run(join(project, name), environment, "add", "-b", name, "some friction")).code).toBe(0);
+  }
+  const listed = async (cwd: string, ...args: string[]) =>
+    (JSON.parse((await run(cwd, environment, "list", "--json", ...args)).stdout) as { about: string }[]).map((entry) => entry.about);
+
+  expect(await listed(project)).toEqual(["pkg", "worktree"]);
+  expect(await listed(join(project, "submodule"))).toEqual(["submodule/src"]);
+  // Outside a Git project the current directory covers everything below it.
+  for (const all of [await listed(root), await listed(project, "--all")]) {
+    expect(all).toEqual(["pkg", "submodule/src", "clone", "worktree"]);
+  }
+});
