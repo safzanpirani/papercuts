@@ -254,14 +254,11 @@ fn lock_key(p: &Path) -> Vec<u16> {
     }
 }
 pub fn same_destination(a: &Path, b: &Path) -> io::Result<bool> {
-    if a == b {
-        return Ok(true);
-    }
     #[cfg(windows)]
-    if lock_key(a) == lock_key(b) {
+    if a != b && lock_key(a) == lock_key(b) {
         return verify_case_alias(a, b);
     }
-    Ok(false)
+    Ok(a == b)
 }
 
 #[cfg(windows)]
