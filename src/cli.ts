@@ -7,6 +7,7 @@ import {
   findPapercut,
   findSimilar,
   findProjectRoot,
+  findProjectOf,
   normalizeAbout,
   normalizeTags,
   readGlobalEntries,
@@ -310,7 +311,7 @@ function describeInFull(entry: Papercut): string {
 const GROUPERS: Record<string, (entry: Papercut) => string[]> = {
   tag: (entry) => (entry.tags.length ? entry.tags.map(canonicalTag) : ["(untagged)"]),
   about: (entry) => [entry.about ?? "(unset)"],
-  project: (entry) => [entry.directory],
+  project: (entry) => [findProjectOf(entry)],
   agent: (entry) => [entry.agent],
   // Group Claude's [1m] context variants with their base model.
   model: (entry) => [entry.modelId.replace(/\[[^\]]*\]$/, "")],

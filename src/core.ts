@@ -159,6 +159,11 @@ export function findProjectRoot(start: string): string {
   }
 }
 
+/** The Git project an entry was logged in. Another system's path, such as `C:\x` on a Mac, stays as it is. */
+export function findProjectOf({ directory }: Pick<Papercut, "directory">): string {
+  return resolve(directory) === directory ? findProjectRoot(directory) : directory;
+}
+
 /** Prefer an explicit name, then agent-specific session markers. */
 export function detectAgent(
   environment: NodeJS.ProcessEnv = process.env,

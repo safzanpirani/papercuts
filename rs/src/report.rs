@@ -2,6 +2,11 @@
 use super::*;
 use crate::core::{TAGS, about, hits, key, number, tag, tags};
 use crate::date::millis;
+/// The Git project an entry was logged in. Another system's path, such as `C:\x` on a Mac, stays as it is.
+fn project_of(e: &Json) -> &Path {
+    let dir = Path::new(key(e, "directory"));
+    if dir.is_absolute() { root(dir) } else { dir }
+}
 pub fn select(o: &Options, cwd: &Path, mut rows: Vec<Json>, any: bool) -> Result<Vec<Json>> {
     let since = o
         .since
@@ -196,7 +201,7 @@ pub fn top(o: &Options, rows: &[Json], dim: &str) {
                 }
             }
             "about" => count(e["about"].as_str().unwrap_or("(unset)").into()),
-            "project" => count(key(e, "directory").into()),
+            "project" => count(project_of(e).to_string_lossy().into()),
             "agent" => count(key(e, "agent").into()),
             "model" => count(
                 re!(r"\[[^\]]*\]$")

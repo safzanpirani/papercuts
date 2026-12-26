@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -243,4 +243,24 @@ test("list, search and top give complete JSON and say when the text is cut", asy
     expect(text.stdout).toContain("(showing 20 of 25; use --limit 0 for all)");
     expect((await run(root, environment, ...args, "--all", "--limit", "0")).stdout).not.toContain("(showing");
   }
+});
+
+test("top project counts a Git project once, whatever subdirectory an entry was logged in", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "papercuts-cli-")));
+  directories.push(root);
+  const environment = { HOME: root, PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"), PAPERCUTS_DECIDE: "0" };
+  const project = join(root, "project");
+  for (const name of [".git", "a", "b/c"]) await mkdir(join(project, name), { recursive: true });
+  for (const directory of [project, join(project, "a"), join(project, "b/c"), root]) {
+    expect((await run(directory, environment, "add", "some friction")).code).toBe(0);
+  }
+  // A path of another system names no project here, least of all the current one.
+  const foreign = process.platform === "win32" ? "/home/x/repo" : "C:\\Users\\x\\repo";
+  await mkdir(join(root, "peers"));
+  await writeFile(join(root, "peers", "other.jsonl"),
+    `${JSON.stringify({ id: "aaaaaa", timestamp: "2026-01-01T00:00:00.000Z", message: "x", directory: foreign })}\n`);
+
+  const top = JSON.parse((await run(project, environment, "top", "project", "--all", "--json")).stdout) as { project: string }[];
+  expect(top[0]).toEqual({ project, entries: 3, hits: 3 } as never);
+  expect(top.slice(1).map((row) => row.project).sort()).toEqual([root, foreign].sort());
 });
