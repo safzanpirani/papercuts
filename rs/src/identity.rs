@@ -17,25 +17,26 @@ pub fn agent(explicit: Option<&str>) -> String {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| get("PAPERCUTS_AGENT"))
-        .unwrap_or_else(|| {
-            for (s, keys) in [
-                ("codex", &["CODEX_THREAD_ID", "CODEX_CI"][..]),
-                ("claude-code", &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]),
-                ("cursor", &["CURSOR_TRACE_ID", "CURSOR_AGENT"]),
-                ("factory-droid", &["FACTORY_AGENT", "DROID_SESSION_ID"]),
-                ("pi", &["PI_AGENT", "PI_SESSION_ID"]),
-                ("opencode", &["OPENCODE_SESSION_ID"]),
-                ("gemini-cli", &["GEMINI_CLI"]),
-            ] {
-                if keys
-                    .iter()
-                    .any(|k| env::var(k).is_ok_and(|v| !v.is_empty()))
-                {
-                    return s.into();
-                }
-            }
-            "unknown-agent".into()
-        })
+        .unwrap_or_else(|| runtime().into())
+}
+fn runtime() -> &'static str {
+    for (s, keys) in [
+        ("codex", &["CODEX_THREAD_ID", "CODEX_CI"][..]),
+        ("claude-code", &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]),
+        ("cursor", &["CURSOR_TRACE_ID", "CURSOR_AGENT"]),
+        ("factory-droid", &["FACTORY_AGENT", "DROID_SESSION_ID"]),
+        ("pi", &["PI_AGENT", "PI_SESSION_ID"]),
+        ("opencode", &["OPENCODE_SESSION_ID"]),
+        ("gemini-cli", &["GEMINI_CLI"]),
+    ] {
+        if keys
+            .iter()
+            .any(|k| env::var(k).is_ok_and(|v| !v.is_empty()))
+        {
+            return s;
+        }
+    }
+    "unknown-agent"
 }
 fn paths(p: &Path) -> Vec<PathBuf> {
     let mut v = fs::read_dir(p)
@@ -79,16 +80,24 @@ pub fn model(explicit: Option<&str>, cwd: &Path) -> Result<String> {
     if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(s.into());
     }
-    for k in [
-        "PAPERCUTS_MODEL_ID",
-        "CODEX_MODEL",
-        "CLAUDE_CODE_MODEL",
-        "ANTHROPIC_MODEL",
-        "CURSOR_MODEL",
-        "OPENCODE_MODEL",
-        "GEMINI_MODEL",
-    ] {
-        if let Some(s) = get(k) {
+    if let Some(s) = get("PAPERCUTS_MODEL_ID") {
+        return Ok(s);
+    }
+    let variables = [
+        ("CODEX_MODEL", "codex"),
+        ("CLAUDE_CODE_MODEL", "claude-code"),
+        ("ANTHROPIC_MODEL", "claude-code"),
+        ("CURSOR_MODEL", "cursor"),
+        ("OPENCODE_MODEL", "opencode"),
+        ("GEMINI_MODEL", "gemini-cli"),
+    ];
+    // An agent with a variable of its own does not run the model that another agent's variable names.
+    let runtime = runtime();
+    let owns = variables.iter().any(|(_, agent)| *agent == runtime);
+    for (k, agent) in variables {
+        if (agent == runtime || !owns)
+            && let Some(s) = get(k)
+        {
             return Ok(s);
         }
     }

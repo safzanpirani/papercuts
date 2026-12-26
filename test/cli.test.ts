@@ -338,3 +338,27 @@ test("subjects.json keys match a subject in any spelling that --about accepts", 
   }
   expect(existsSync(repo("other"))).toBe(false);
 });
+
+test("another agent's model variable does not name the model of the detected agent", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
+  directories.push(root);
+  const sessions = join(root, ".codex", "sessions", "2026", "01", "01");
+  await mkdir(sessions, { recursive: true });
+  await writeFile(join(sessions, "rollout-2026-01-01T00-00-00-thread-1.jsonl"),
+    `${JSON.stringify({ type: "turn_context", payload: { model: "gpt-session" } })}\n`);
+  const common = { HOME: root, PAPERCUTS_FILE: join(root, "PAPERCUTS.md"), PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"), PAPERCUTS_DECIDE: "0", ANTHROPIC_MODEL: "claude-set" };
+
+  for (const [environment, agent, modelId] of [
+    [{ CODEX_THREAD_ID: "thread-1" }, "codex", "gpt-session"],
+    [{ CODEX_THREAD_ID: "thread-1", CODEX_MODEL: "gpt-set" }, "codex", "gpt-set"],
+    [{ CODEX_THREAD_ID: "thread-1", PAPERCUTS_MODEL_ID: "exact" }, "codex", "exact"],
+    [{ CODEX_THREAD_ID: "unsaved" }, "codex", "unknown-model"],
+    [{ CLAUDECODE: "1", CODEX_MODEL: "gpt-set" }, "claude-code", "claude-set"],
+    // These have no variable of their own, so any that is set is the best sign.
+    [{ DROID_SESSION_ID: "1" }, "factory-droid", "claude-set"],
+    [{}, "unknown-agent", "claude-set"],
+  ] as [Record<string, string>, string, string][]) {
+    const added = await run(root, { ...common, ...environment }, "add", "--json", "some friction");
+    expect(JSON.parse(added.stdout)).toMatchObject({ agent, modelId });
+  }
+});

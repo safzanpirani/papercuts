@@ -320,15 +320,21 @@ export async function detectModelId(
   explicit?: string,
   directory: string = process.cwd(),
 ): Promise<string> {
+  const variables = [
+    ["CODEX_MODEL", "codex"],
+    ["CLAUDE_CODE_MODEL", "claude-code"],
+    ["ANTHROPIC_MODEL", "claude-code"],
+    ["CURSOR_MODEL", "cursor"],
+    ["OPENCODE_MODEL", "opencode"],
+    ["GEMINI_MODEL", "gemini-cli"],
+  ] as const;
+  // An agent with a variable of its own does not run the model that another agent's variable names.
+  const runtime = detectAgent({ ...environment, PAPERCUTS_AGENT: undefined });
+  const own = variables.filter(([, agent]) => agent === runtime);
   const configured = [
     explicit,
     environment.PAPERCUTS_MODEL_ID,
-    environment.CODEX_MODEL,
-    environment.CLAUDE_CODE_MODEL,
-    environment.ANTHROPIC_MODEL,
-    environment.CURSOR_MODEL,
-    environment.OPENCODE_MODEL,
-    environment.GEMINI_MODEL,
+    ...(own.length ? own : variables).map(([name]) => environment[name]),
   ].find((value) => value?.trim());
   if (configured) return configured.trim();
 

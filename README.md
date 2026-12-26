@@ -90,7 +90,8 @@ papercuts path
 ```
 
 Agent detection is automatic for common runtimes. Model detection checks
-runtime-specific environment variables, the active Codex rollout identified by
+the model variables of the detected agent (inside Codex, `CODEX_MODEL` but not
+`ANTHROPIC_MODEL`), the active Codex rollout identified by
 `CODEX_THREAD_ID`, and the newest Claude Code transcript for the current
 project. Codex date partitions remain a newest-first serial scan. Claude transcript
 metadata uses an eight-file stat pool, skips files that disappear between listing and
