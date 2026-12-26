@@ -185,6 +185,38 @@ test("resolve, bump and show act on every named ID, or change nothing when one w
   for (const id of ids) expect(text.stdout).toContain(id);
 });
 
+test("a failure reading the second log leaves the entire batch unchanged", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-batch-"));
+  directories.push(root);
+  const mirror = join(root, "global.jsonl"), log = join(root, "PAPERCUTS.md");
+  const env = { HOME: root, PAPERCUTS_GLOBAL_FILE: mirror, PAPERCUTS_FILE: log, PAPERCUTS_AGENT: "test", PAPERCUTS_MODEL_ID: "test" };
+  const first = JSON.parse((await run(root, env, "add", "--json", "First entry in the log.")).stdout);
+  const second = { ...first, id: first.id === "fffffe" ? "fffffd" : "fffffe", message: "Log path is a directory.", file: root };
+  const before = `${JSON.stringify(first)}\n${JSON.stringify(second)}\n`;
+  await writeFile(mirror, before);
+  const markdown = await readFile(log, "utf8");
+  for (const verb of ["bump", "resolve"]) {
+    const result = await run(root, env, verb, first.id, second.id, "--json");
+    expect([result.code, result.stdout]).toEqual([1, ""]);
+    expect(await readFile(log, "utf8")).toBe(markdown);
+    expect(await readFile(mirror, "utf8")).toBe(before);
+  }
+});
+
+test("competing resolutions of overlapping batches leave only the winning pair resolved", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-race-"));
+  directories.push(root);
+  const env = { HOME: root, PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl") };
+  const rows = ["aaaaaa", "bbbbbb", "cccccc"].map(id => ({ id, timestamp: "2026-01-01T00:00:00.000Z", message: id,
+    agent: "test", modelId: "test", directory: root, tags: [], file: join(root, "PAPERCUTS.md") }));
+  await writeFile(env.PAPERCUTS_GLOBAL_FILE, rows.map(row => JSON.stringify(row)).join("\n"));
+  const results = await Promise.all(["aaaaaa", "bbbbbb"].map(id => run(root, env, "resolve", id, "cccccc", "--global-only", "--note", id)));
+  expect(results.map(r => r.code).sort()).toEqual([0, 1]);
+  const updated = JSON.parse((await run(root, env, "list", "--all", "--resolved", "--json")).stdout);
+  const winner = results[0]!.code === 0 ? "aaaaaa" : "bbbbbb";
+  expect(updated.map((r: { id: string }) => r.id).sort()).toEqual([winner, "cccccc"]);
+});
+
 test("list, search and top give complete JSON and say when the text is cut", async () => {
   const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
   directories.push(root);

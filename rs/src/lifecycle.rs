@@ -84,7 +84,6 @@ fn destinations(req: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>> {
 }
 /// One papercut in the mirror: its row here, and the state that all machines' rows add up to.
 struct Target {
-    data: Vec<u8>,
     /// Where the row stands; None until this machine first changes another machine's papercut.
     range: Option<std::ops::Range<usize>>,
     row: Json,
@@ -93,12 +92,21 @@ struct Target {
 }
 // Keep every other record, including torn lines and JS-only escapes, byte-for-byte.
 // A lossy ID probe is used *only* to reject edits to unsupported records.
-fn target(path: &Path, prefix: &str) -> Result<Target> {
+fn batch(path: &Path, ids: &[String]) -> Result<(Vec<u8>, Vec<Target>)> {
     let data = match fs::read(path) {
         Ok(v) => v,
         Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
         Err(e) => return Err(e.into()),
     };
+    let peer_rows = peers(path);
+    let targets = ids
+        .iter()
+        .map(|id| target(&data, &peer_rows, id))
+        .collect::<Result<_>>()?;
+    Ok((data, targets))
+}
+
+fn target(data: &[u8], peer_rows: &[Json], prefix: &str) -> Result<Target> {
     let mut own = vec![];
     let mut at = 0;
     for line in data.split_inclusive(|c| *c == b'\n') {
@@ -122,8 +130,11 @@ fn target(path: &Path, prefix: &str) -> Result<Target> {
         }
         at += line.len();
     }
-    let mut peers = peers(path);
-    peers.retain(|e| key(e, "id").starts_with(prefix));
+    let mut peers: Vec<_> = peer_rows
+        .iter()
+        .filter(|e| key(e, "id").starts_with(prefix))
+        .cloned()
+        .collect();
     let rows = own.iter().map(|(_, e)| e).chain(&peers).cloned().collect();
     let mut found = merge(rows);
     let merged = found.swap_remove(crate::core::find(&found, prefix)?);
@@ -145,7 +156,6 @@ fn target(path: &Path, prefix: &str) -> Result<Target> {
         }
     };
     Ok(Target {
-        data,
         range,
         row,
         peers,
@@ -184,7 +194,7 @@ fn lossy_surrogates(s: &str) -> String {
     out.push_str(rest);
     out
 }
-pub fn update(id: &str, o: &Options) -> Result<Json> {
+pub fn update(ids: &[String], o: &Options) -> Result<Vec<Json>> {
     if o.global_only && !o.files.is_empty() {
         return Err("--global-only and --file cannot be combined".into());
     }
@@ -196,10 +206,16 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
             names(e)
         }
     };
-    let time = now();
+    let all_files = |targets: &[Target]| {
+        destinations(
+            &targets
+                .iter()
+                .flat_map(|t| get_paths(&t.merged))
+                .collect::<Vec<_>>(),
+        )
+    };
     loop {
-        let snapshot = target(&mirror, id)?.merged;
-        let files = destinations(&get_paths(&snapshot))?;
+        let files = all_files(&batch(&mirror, ids)?.1)?;
         let g = store::canonical(&mirror)?;
         if store::contains_destination(files.iter().map(|(p, _)| p), &g)? {
             return Err("global mirror cannot also be a Markdown log".into());
@@ -207,14 +223,8 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
         let mut paths = vec![g];
         paths.extend(files.iter().map(|(p, _)| p.clone()));
         let result = store::with(&paths, || {
-            let Target {
-                mut data,
-                range,
-                mut row,
-                peers,
-                merged,
-            } = target(&mirror, id)?;
-            let fresh = destinations(&get_paths(&merged))?;
+            let (mut data, targets) = batch(&mirror, ids)?;
+            let fresh = all_files(&targets)?;
             for (p, _) in &fresh {
                 if !store::contains_destination(files.iter().map(|(q, _)| q), p)? {
                     return Ok(None);
@@ -223,50 +233,89 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
             if fresh.len() != files.len() {
                 return Ok(None);
             }
-            if o.verb == "resolve" {
-                if merged["status"] == "resolved" {
-                    return Err(
-                        format!("papercut {} is already resolved", key(&merged, "id")).into(),
-                    );
-                }
-                row["status"] = json!("resolved");
-                row["resolvedAt"] = json!(time);
-                if let Some(note) = &o.note {
-                    row["resolution"] = json!(note.trim())
+            let time = now();
+            let mut results = vec![];
+            let mut changes: Vec<(PathBuf, String, String)> = vec![];
+            let mut edits = vec![];
+            let mut additions = vec![];
+            for Target {
+                range,
+                mut row,
+                peers,
+                merged,
+            } in targets
+            {
+                if o.verb == "resolve" {
+                    if merged["status"] == "resolved" {
+                        return Err(
+                            format!("papercut {} is already resolved", key(&merged, "id")).into(),
+                        );
+                    }
+                    row["status"] = json!("resolved");
+                    row["resolvedAt"] = json!(time);
+                    if let Some(note) = &o.note {
+                        row["resolution"] = json!(note.trim())
+                    } else {
+                        row.as_object_mut().unwrap().shift_remove("resolution");
+                    }
                 } else {
-                    row.as_object_mut().unwrap().shift_remove("resolution");
+                    for k in ["resolvedAt", "resolution"] {
+                        row.as_object_mut().unwrap().shift_remove(k);
+                    }
+                    row["occurrences"] = number(hits(&row) + 1.);
+                    row["lastSeen"] = json!(time);
+                    row["status"] = json!("open");
                 }
-            } else {
-                for k in ["resolvedAt", "resolution"] {
-                    row.as_object_mut().unwrap().shift_remove(k);
+                let mut line = serde_json::to_vec(&row)?;
+                let e = &merge(std::iter::once(row).chain(peers).collect()).remove(0);
+                let b = bullet(e).unwrap();
+                let (mut annotated, mut missed) = (vec![], vec![]);
+                for (p, reported) in destinations(&get_paths(&merged))? {
+                    if !store::contains_destination(files.iter().map(|(q, _)| q), &p)? {
+                        return Ok(None);
+                    }
+                    let mut pending = None;
+                    for (index, (file, _, _)) in changes.iter().enumerate() {
+                        if store::same_destination(file, &p)? {
+                            pending = Some(index);
+                            break;
+                        }
+                    }
+                    if let Some(index) = pending {
+                        let after = &mut changes[index].2;
+                        if let Some((at, _)) = section(after, e) {
+                            *after = annotate(after, at, &b);
+                            annotated.push(reported);
+                        } else {
+                            missed.push(reported);
+                        }
+                    } else if let Some(before) = store::read(&p)?
+                        && let Some((at, _)) = section(&before, e)
+                    {
+                        let after = annotate(&before, at, &b);
+                        changes.push((p, before, after));
+                        annotated.push(reported);
+                    } else {
+                        missed.push(reported);
+                    }
                 }
-                row["occurrences"] = number(hits(&row) + 1.);
-                row["lastSeen"] = json!(time);
-                row["status"] = json!("open");
-            }
-            let mut line = serde_json::to_vec(&row)?;
-            let e = &merge(std::iter::once(row).chain(peers).collect()).remove(0);
-            let b = bullet(e).unwrap();
-            let (mut annotated, mut missed, mut changes) = (vec![], vec![], vec![]);
-            for (p, reported) in &files {
-                if let Some(before) = store::read(p)?
-                    && let Some((at, _)) = section(&before, e)
-                {
-                    let after = annotate(&before, at, &b);
-                    changes.push((p, before, after));
-                    annotated.push(reported)
+                results.push(json!({"entry":e,"annotated":annotated,"missed":missed}));
+                if let Some(range) = range {
+                    edits.push((range, line));
                 } else {
-                    missed.push(reported)
+                    line.push(b'\n');
+                    additions.extend(line);
                 }
             }
-            let result = json!({"entry":e,"annotated":annotated,"missed":missed});
-            if range.is_none() {
-                if data.last().is_some_and(|c| *c != b'\n') {
-                    line.insert(0, b'\n')
-                }
-                line.push(b'\n')
+            // Original byte offsets remain valid when replaced from the end of the log.
+            edits.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+            for (range, line) in edits {
+                data.splice(range, line);
             }
-            data.splice(range.unwrap_or(data.len()..data.len()), line);
+            if !additions.is_empty() && data.last().is_some_and(|c| *c != b'\n') {
+                data.push(b'\n');
+            }
+            data.extend(additions);
             let mut published = 0;
             let write = (|| -> Result<()> {
                 for (p, _, after) in &changes {
@@ -285,7 +334,7 @@ pub fn update(id: &str, o: &Options) -> Result<Json> {
                 }
                 return Err(err);
             }
-            Ok(Some(result))
+            Ok(Some(results))
         })?;
         if let Some(r) = result {
             return Ok(r);

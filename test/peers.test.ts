@@ -82,6 +82,15 @@ test("replacing the local mirror never folds peer rows or their bumps into it", 
 
 for (const [name, cli] of clis) {
   describe(`${name} CLI with other machines' logs`, () => {
+    test("one batch updates a local row and two peer rows without modifying the peer log", () => {
+      const peer = jsonl(row("bbbbbb", "remote", { occurrences: 4 }), row("cccccc", "other remote"));
+      const home = machine(newRoot(), "max", jsonl(row("aaaaaa", "local")), { air: peer });
+      run(cli, home, "bump", "bbb", "aaa", "ccc", "--global-only");
+      const updated = rows(cli, home).map(r => [r.id, r.occurrences]).sort();
+      expect(updated).toEqual([["aaaaaa", 2], ["bbbbbb", 5], ["cccccc", 2]]);
+      expect(readFileSync(join(home, ".papercuts/peers/air.jsonl"), "utf8")).toBe(peer);
+    });
+
     test("shows, searches and counts every machine's papercuts", () => {
       const home = machine(newRoot(), "max", jsonl(row("aaaaaa", "local friction")), {
         air: jsonl(row("bbbbbb", "browser relay hangs", { about: "browse", occurrences: 3 })),

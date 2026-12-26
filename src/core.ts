@@ -922,15 +922,16 @@ export function findPapercut(entries: Papercut[], id: string): Papercut {
   return matches[0]!;
 }
 
-async function updateEntry(
-  id: string,
-  apply: (row: Papercut, entry: Papercut) => { row: Papercut; bullet: (entry: Papercut) => string },
-  options: LifecycleOptions,
-): Promise<LifecycleResult> {
+/** Stage the whole batch under one lock set. No ID is published until all destinations are ready. */
+export async function updatePapercuts(
+  ids: string[],
+  verb: "resolve" | "bump",
+  options: LifecycleOptions & { note?: string } = {},
+): Promise<LifecycleResult[]> {
   const environment = options.environment ?? process.env;
   const globalFile = resolveGlobalFile(environment);
   if (!globalFile) throw new Error("global mirror is disabled; nothing to update");
-  const readTarget = async () => {
+  const readBatch = async () => {
     const bytes = await readFile(globalFile).catch((e: NodeJS.ErrnoException) => {
       if (e.code !== "ENOENT") throw e;
       return Buffer.alloc(0);
@@ -941,64 +942,89 @@ async function updateEntry(
       const next = lf < 0 ? bytes.length : lf;
       const stop = next > at && bytes[next - 1] === 13 ? next - 1 : next;
       const row = parseGlobalEntry(bytes.toString("utf8", at, stop));
-      if (row?.id.startsWith(id)) own.push({ row, start: at, end: stop });
+      if (row && ids.some(id => row.id.startsWith(id))) own.push({ row, start: at, end: stop });
       at = next + 1;
     }
-    const peers = (await readPeerEntries(globalFile)).filter((row) => row.id.startsWith(id));
-    const target = findPapercut(mergeEntries([...own.map(({ row }) => row), ...peers]), id);
-    const key = entryKey(target);
-    const logged = own.find(({ row }) => entryKey(row) === key);
-    return {
-      target,
-      peers: peers.filter((row) => entryKey(row) === key),
-      // The first change to another machine's papercut adds a row here, without that machine's bumps.
-      row: logged?.row ?? { ...without(target, ["lastSeen", "resolvedAt", "resolution"]), status: "open" as const, occurrences: 1 },
-      publish: (row: Papercut) => logged
-        ? Buffer.concat([bytes.subarray(0, logged.start), Buffer.from(JSON.stringify(row)), bytes.subarray(logged.end)])
-        : Buffer.concat([bytes, Buffer.from(`${bytes.length && bytes.at(-1) !== 10 ? "\n" : ""}${JSON.stringify(row)}\n`)]),
-    };
+    const peers = (await readPeerEntries(globalFile)).filter(row => ids.some(id => row.id.startsWith(id)));
+    const rows = mergeEntries([...own.map(({ row }) => row), ...peers]);
+    const targets = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      const target = findPapercut(rows, id);
+      const key = entryKey(target);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const logged = own.find(({ row }) => entryKey(row) === key);
+      const requested = options.files ?? await markdownCopies(target, environment);
+      const destinations = await Promise.all(requested.map(file => destinationPath(file)));
+      targets.push({
+        target, logged, requested, destinations,
+        peers: peers.filter(row => entryKey(row) === key),
+        // A peer-only entry gets a local row, without the other machine's bumps.
+        row: logged?.row ?? { ...without(target, ["lastSeen", "resolvedAt", "resolution"]), status: "open" as const, occurrences: 1 },
+      });
+    }
+    return { bytes, targets, files: await uniqueFiles(targets.flatMap(t => t.destinations)) };
   };
   while (true) {
     // Discover destinations, then re-read lifecycle state under the full lock set.
-    const snapshot = await readTarget();
-    const requested = options.files ?? await markdownCopies(snapshot.target, environment);
-    const destinations = await Promise.all(requested.map(file => destinationPath(file)));
-    const byKey = await uniqueFiles(destinations);
+    const { files: byKey } = await readBatch();
     const files = [...byKey.values()];
     const globalPath = await destinationPath(globalFile);
     const collision=byKey.get(destinationKey(globalPath));
     if (collision !== undefined && await sameDestination(collision,globalPath)) throw new Error("global mirror cannot also be a Markdown log");
     const result = await withFileLocks([globalPath, ...files], async () => {
-      const { target, peers, row, publish } = await readTarget();
-      const currentRequested = options.files ?? await markdownCopies(target, environment);
-      const currentFiles = await uniqueFiles(await Promise.all(currentRequested.map(file => destinationPath(file))));
+      const { bytes, targets, files: currentFiles } = await readBatch();
       // Replacements or changed subject mappings must not acquire locks out of order.
       if (currentFiles.size !== byKey.size) return undefined;
       for (const [key,path] of currentFiles) {const previous=byKey.get(key); if (previous===undefined || !await sameDestination(previous,path)) return undefined;}
-      const change = apply(row, target);
-      const entry = mergeEntries([change.row, ...peers])[0]!;
-      const bullets = [change.bullet(entry)];
-      const annotated: string[] = [];
-      const missed: string[] = [];
-      const changes: { file: string; before: string; after: string }[] = [];
-      for (const file of files) {
-        const reported = resolve(requested[destinations.indexOf(file)]!);
-        const before = await readMarkdown(file);
-        const after = before === undefined ? undefined : annotatedMarkdown(before, entry, bullets);
-        if (after === undefined) missed.push(reported);
-        else {
-          annotated.push(reported);
-          changes.push({ file, before: before!, after });
+      const time = (options.now ?? new Date()).toISOString();
+      const changes = new Map<string, { file: string; before: string; after: string }>();
+      const edits: { start: number; end: number; text: Buffer }[] = [];
+      const additions: string[] = [];
+      const results: LifecycleResult[] = [];
+      for (const { target, row, logged, peers, requested, destinations } of targets) {
+        if (verb === "resolve" && target.status === "resolved") throw new Error(`papercut ${target.id} is already resolved`);
+        const note = options.note?.trim();
+        const updated: Papercut = verb === "resolve"
+          ? { ...row, status: "resolved", resolvedAt: time, resolution: note }
+          : { ...without(row, ["resolvedAt", "resolution"]), occurrences: row.occurrences + 1, lastSeen: time, status: "open" };
+        const entry = mergeEntries([updated, ...peers])[0]!;
+        const bullet = verb === "resolve" ? resolutionBullet(time, note) : hitAgainBullet(time, entry.occurrences);
+        const annotated: string[] = [];
+        const missed: string[] = [];
+        for (const [key, path] of await uniqueFiles(destinations)) {
+          const file = byKey.get(key)!;
+          const reported = resolve(requested[destinations.indexOf(path)]!);
+          const pending = changes.get(key);
+          const before = pending?.after ?? await readMarkdown(file);
+          const after = before === undefined ? undefined : annotatedMarkdown(before, entry, [bullet]);
+          if (after === undefined) missed.push(reported);
+          else {
+            annotated.push(reported);
+            changes.set(key, { file, before: pending?.before ?? before!, after });
+          }
         }
+        results.push({ entry, annotated, missed });
+        if (logged) edits.push({ start: logged.start, end: logged.end, text: Buffer.from(JSON.stringify(updated)) });
+        else additions.push(JSON.stringify(updated));
       }
+      const parts: Buffer[] = [];
+      let offset = 0;
+      for (const edit of edits.sort((a, b) => a.start - b.start)) {
+        parts.push(bytes.subarray(offset, edit.start), edit.text);
+        offset = edit.end;
+      }
+      parts.push(bytes.subarray(offset));
+      if (additions.length) parts.push(Buffer.from(`${bytes.length && bytes.at(-1) !== 10 ? "\n" : ""}${additions.join("\n")}\n`));
       // Publish JSON last; roll back ordinary failures while retaining every lock.
-      const published: typeof changes = [];
+      const published = [];
       try {
-        for (const change of changes) {
+        for (const change of changes.values()) {
           await atomicWrite(change.file, change.after);
           published.push(change);
         }
-        await atomicWrite(globalFile, publish(change.row));
+        await atomicWrite(globalFile, Buffer.concat(parts));
       } catch (error) {
         const failures: unknown[] = [error];
         for (const change of published.reverse()) {
@@ -1011,7 +1037,7 @@ async function updateEntry(
         if (failures.length > 1) throw new AggregateError(failures, "papercut update and Markdown rollback failed");
         throw error;
       }
-      return { entry, annotated, missed };
+      return results;
     });
     if (result) return result;
   }
@@ -1029,34 +1055,14 @@ export async function resolvePapercut(
   id: string,
   options: LifecycleOptions & { note?: string } = {},
 ): Promise<LifecycleResult> {
-  const resolvedAt = (options.now ?? new Date()).toISOString();
-  return updateEntry(
-    id,
-    (row, entry) => {
-      if (entry.status === "resolved") throw new Error(`papercut ${entry.id} is already resolved`);
-      const note = options.note?.trim();
-      return {
-        row: { ...row, status: "resolved", resolvedAt, resolution: note },
-        bullet: () => resolutionBullet(resolvedAt, note),
-      };
-    },
-    options,
-  );
+  return (await updatePapercuts([id], "resolve", options))[0]!;
 }
 
 export async function bumpPapercut(
   id: string,
   options: LifecycleOptions = {},
 ): Promise<LifecycleResult> {
-  const lastSeen = (options.now ?? new Date()).toISOString();
-  return updateEntry(
-    id,
-    (row) => ({
-      row: { ...without(row, ["resolvedAt", "resolution"]), occurrences: row.occurrences + 1, lastSeen, status: "open" },
-      bullet: (entry) => hitAgainBullet(lastSeen, entry.occurrences),
-    }),
-    options,
-  );
+  return (await updatePapercuts([id], "bump", options))[0]!;
 }
 
 export interface CopyDrift {

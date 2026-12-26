@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
 import { resolve, sep } from "node:path";
 import {
-  bumpPapercut,
   CANONICAL_TAGS,
   canonicalTag,
   checkMarkdownCopies,
@@ -15,7 +14,7 @@ import {
   sameFriction,
   type LifecycleResult,
   resolveLogFile,
-  resolvePapercut,
+  updatePapercuts,
   suggestTag,
   type Papercut,
 } from "./core.ts";
@@ -439,15 +438,11 @@ async function lifecycleIds({ command, positionals }: ParsedArgs): Promise<strin
   return [...ids];
 }
 
-async function runLifecycle(parsed: ParsedArgs, verb: string, update: (id: string) => Promise<LifecycleResult>): Promise<void> {
+async function runLifecycle(parsed: ParsedArgs, verb: "Resolved" | "Bumped"): Promise<void> {
   const ids = await lifecycleIds(parsed);
-  const done: LifecycleResult[] = [];
-  try {
-    for (const id of ids) done.push(await update(id));
-  } finally {
-    if (!parsed.json) for (const result of done) reportLifecycle(verb, result);
-    else if (done.length) console.log(JSON.stringify(parsed.positionals.length === 1 ? done[0] : done, null, 2));
-  }
+  const done = await updatePapercuts(ids, verb === "Resolved" ? "resolve" : "bump", { note: parsed.note, files: lifecycleFiles(parsed) });
+  if (!parsed.json) for (const result of done) reportLifecycle(verb, result);
+  else console.log(JSON.stringify(parsed.positionals.length === 1 ? done[0] : done, null, 2));
 }
 
 function reportLifecycle(verb: string, result: LifecycleResult): void {
@@ -519,10 +514,10 @@ async function main(): Promise<void> {
       await runTags(parsed);
       return;
     case "resolve":
-      await runLifecycle(parsed, "Resolved", (id) => resolvePapercut(id, { note: parsed.note, files: lifecycleFiles(parsed) }));
+      await runLifecycle(parsed, "Resolved");
       return;
     case "bump":
-      await runLifecycle(parsed, "Bumped", (id) => bumpPapercut(id, { files: lifecycleFiles(parsed) }));
+      await runLifecycle(parsed, "Bumped");
       return;
     case "check":
       await runCheck(parsed);

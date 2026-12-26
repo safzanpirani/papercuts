@@ -296,16 +296,7 @@ fn run() -> Result<()> {
         }
         "bump" | "resolve" => {
             let ids = targets(&o)?;
-            let (mut done, mut failed) = (vec![], None);
-            for id in &ids {
-                match lifecycle::update(id, &o) {
-                    Ok(r) => done.push(r),
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                }
-            }
+            let done = lifecycle::update(&ids, &o)?;
             if o.json {
                 match done.as_slice() {
                     [] => {}
@@ -342,9 +333,6 @@ fn run() -> Result<()> {
                         }
                     }
                 }
-            }
-            if let Some(e) = failed {
-                return Err(e);
             }
         }
         "check" => {
