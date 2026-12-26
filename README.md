@@ -126,6 +126,9 @@ and up to 24 open entries go to Google, so keep secrets out of messages. Entries
 written before IDs and statuses existed get both derived on read, so old logs
 keep working unchanged.
 
+`show`, `resolve`, and `bump` take several IDs. When one of the words is not an ID,
+nothing changes and the command fails; with several IDs, `--json` prints an array.
+
 Lifecycle annotations match an entry's ID first; timestamp matching applies only to legacy headings without IDs. Bumping a resolved entry reopens it and clears its current resolution fields. The Markdown log retains the resolution and repeat history.
 
 An entry's known copies are the log it was first written to and, when its subject

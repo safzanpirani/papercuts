@@ -6,9 +6,9 @@ Usage:
   papercuts list [list options]
   papercuts search <terms...> [list options]
   papercuts top [tag|about|project|agent|model] [list options]
-  papercuts show <id> [--json]
-  papercuts resolve <id> [--note <text>] [--file <path>... | --global-only]
-  papercuts bump <id> [--file <path>... | --global-only]
+  papercuts show <id>... [--json]
+  papercuts resolve <id>... [--note <text>] [--file <path>... | --global-only]
+  papercuts bump <id>... [--file <path>... | --global-only]
   papercuts check [--all] [--file <path>...] [--fix]
   papercuts tags
   papercuts path [--file <path>]

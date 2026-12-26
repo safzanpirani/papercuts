@@ -143,3 +143,44 @@ test("an ID that only a synced PAPERCUTS.md holds is reported with its place", a
   expect((await run(root, environment, "show", "zzzzzz")).stderr.trimEnd()).toEndWith("no papercut with ID zzzzzz");
   expect(await readFile(environment.PAPERCUTS_FILE, "utf8")).toBe(markdown);
 });
+
+test("resolve, bump and show act on every named ID, or change nothing when one word is no ID", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
+  directories.push(root);
+  const environment = {
+    HOME: root,
+    PAPERCUTS_FILE: join(root, "PAPERCUTS.md"),
+    PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"),
+    PAPERCUTS_AGENT: "test-agent",
+    PAPERCUTS_MODEL_ID: "test-model",
+  };
+  const ids: string[] = [];
+  for (const message of ["Export dropped the UV map.", "fleet cp rejected a second source file."]) {
+    ids.push((JSON.parse((await run(root, environment, "add", "--json", message)).stdout) as { id: string }).id);
+  }
+  const [first, second] = ids as [string, string];
+  const markdown = await readFile(environment.PAPERCUTS_FILE, "utf8");
+  const mirror = await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8");
+
+  for (const args of [["resolve", first, "fixed", "by", "upgrading"], ["bump", first, second, "fixed"], ["show", first, "fixed"]]) {
+    const result = await run(root, environment, ...args);
+    expect([result.code, result.stdout]).toEqual([1, ""]);
+    expect(result.stderr).toContain("no papercut with ID fixed");
+    if (args[0] !== "show") expect(result.stderr).toContain("--note");
+  }
+  expect(await readFile(environment.PAPERCUTS_FILE, "utf8")).toBe(markdown);
+  expect(await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8")).toBe(mirror);
+
+  const bumped = await run(root, environment, "bump", first, second, "--json");
+  expect(JSON.parse(bumped.stdout)).toMatchObject([{ entry: { id: first, occurrences: 2 } }, { entry: { id: second, occurrences: 2 } }]);
+
+  // An ID named twice is one entry.
+  const resolved = await run(root, environment, "resolve", first, second, first.slice(0, 5), "--note", "fixed both");
+  expect([resolved.code, resolved.stderr]).toEqual([0, ""]);
+  for (const id of ids) expect(resolved.stdout).toContain(`✓ Resolved ${id}`);
+
+  const shown = await run(root, environment, "show", first, second, "--json");
+  expect(JSON.parse(shown.stdout)).toMatchObject(ids.map((id) => ({ id, status: "resolved", resolution: "fixed both" })));
+  const text = await run(root, environment, "show", first, second);
+  for (const id of ids) expect(text.stdout).toContain(id);
+});

@@ -28,9 +28,9 @@ Usage:
   papercuts list [list options]
   papercuts search <terms...> [list options]
   papercuts top [tag|about|project|agent|model] [list options]
-  papercuts show <id> [--json]
-  papercuts resolve <id> [--note <text>] [--file <path>... | --global-only]
-  papercuts bump <id> [--file <path>... | --global-only]
+  papercuts show <id>... [--json]
+  papercuts resolve <id>... [--note <text>] [--file <path>... | --global-only]
+  papercuts bump <id>... [--file <path>... | --global-only]
   papercuts check [--all] [--file <path>...] [--fix]
   papercuts tags
   papercuts path [--file <path>]
@@ -278,12 +278,17 @@ async function runList(parsed: ParsedArgs): Promise<void> {
 }
 
 async function runShow(parsed: ParsedArgs): Promise<void> {
-  const id = parsed.positionals[0] ?? fail("show requires a papercut ID");
-  const entry = findPapercut(await readGlobalEntries(), id);
+  if (!parsed.positionals.length) fail("show requires a papercut ID");
+  const entries = await readGlobalEntries();
+  const found = parsed.positionals.map((id) => findPapercut(entries, id));
   if (parsed.json) {
-    console.log(JSON.stringify(entry, null, 2));
+    console.log(JSON.stringify(found.length === 1 ? found[0] : found, null, 2));
     return;
   }
+  console.log(found.map(describeInFull).join("\n\n"));
+}
+
+function describeInFull(entry: Papercut): string {
   const bits = [entry.about ? `about:${entry.about}` : undefined, ...entry.tags].filter(Boolean);
   const lines = [
     `${entry.id}  ${entry.timestamp}  ${entry.agent} — ${entry.modelId}`,
@@ -295,7 +300,7 @@ async function runShow(parsed: ParsedArgs): Promise<void> {
   if (bits.length) lines.push(`  tags:      ${bits.join(", ")}`);
   if (entry.lastSeen) lines.push(`  last seen: ${entry.lastSeen}`);
   if (entry.resolvedAt) lines.push(`  resolved:  ${entry.resolvedAt}${entry.resolution ? ` — ${entry.resolution}` : ""}`);
-  console.log([...lines, "", entry.message].join("\n"));
+  return [...lines, "", entry.message].join("\n");
 }
 
 const GROUPERS: Record<string, (entry: Papercut) => string[]> = {
@@ -407,11 +412,37 @@ function lifecycleFiles(parsed: ParsedArgs): string[] | undefined {
   return parsed.files.length ? parsed.files.map((file) => resolve(file)) : undefined;
 }
 
-function reportLifecycle(parsed: ParsedArgs, verb: string, result: LifecycleResult): void {
-  if (parsed.json) {
-    console.log(JSON.stringify(result, null, 2));
-    return;
+/** The entries that `bump` or `resolve` names. Several are all looked up before the first one changes. */
+async function lifecycleIds({ command, positionals }: ParsedArgs): Promise<string[]> {
+  if (!positionals.length) fail(`${command} requires a papercut ID`);
+  if (positionals.length === 1) return positionals;
+  const entries = await readGlobalEntries();
+  const ids = new Set<string>();
+  for (const word of positionals) {
+    let entry: Papercut;
+    try {
+      entry = findPapercut(entries, word);
+    } catch (error) {
+      fail(`${(error as Error).message}; nothing changed (\`resolve\` takes a note with --note "<text>")`);
+    }
+    if (command === "resolve" && entry.status === "resolved") fail(`papercut ${entry.id} is already resolved; nothing changed`);
+    ids.add(entry.id);
   }
+  return [...ids];
+}
+
+async function runLifecycle(parsed: ParsedArgs, verb: string, update: (id: string) => Promise<LifecycleResult>): Promise<void> {
+  const ids = await lifecycleIds(parsed);
+  const done: LifecycleResult[] = [];
+  try {
+    for (const id of ids) done.push(await update(id));
+  } finally {
+    if (!parsed.json) for (const result of done) reportLifecycle(verb, result);
+    else if (done.length) console.log(JSON.stringify(parsed.positionals.length === 1 ? done[0] : done, null, 2));
+  }
+}
+
+function reportLifecycle(verb: string, result: LifecycleResult): void {
   const { entry, annotated, missed } = result;
   const count = verb === "Bumped" ? ` to ×${entry.occurrences}` : "";
   console.log(`✓ ${verb} ${entry.id}${count} in the global mirror`);
@@ -479,16 +510,12 @@ async function main(): Promise<void> {
     case "tags":
       await runTags(parsed);
       return;
-    case "resolve": {
-      const id = parsed.positionals[0] ?? fail("resolve requires a papercut ID");
-      reportLifecycle(parsed, "Resolved", await resolvePapercut(id, { note: parsed.note, files: lifecycleFiles(parsed) }));
+    case "resolve":
+      await runLifecycle(parsed, "Resolved", (id) => resolvePapercut(id, { note: parsed.note, files: lifecycleFiles(parsed) }));
       return;
-    }
-    case "bump": {
-      const id = parsed.positionals[0] ?? fail("bump requires a papercut ID");
-      reportLifecycle(parsed, "Bumped", await bumpPapercut(id, { files: lifecycleFiles(parsed) }));
+    case "bump":
+      await runLifecycle(parsed, "Bumped", (id) => bumpPapercut(id, { files: lifecycleFiles(parsed) }));
       return;
-    }
     case "check":
       await runCheck(parsed);
       return;

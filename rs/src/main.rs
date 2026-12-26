@@ -223,6 +223,30 @@ fn add(o: &Options, cwd: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// The entries that `bump` or `resolve` names. Several are all looked up before the first one changes.
+fn targets(o: &Options) -> Result<Vec<String>> {
+    if o.terms.is_empty() {
+        return Err(format!("{} requires a papercut ID", o.verb).into());
+    }
+    if o.terms.len() == 1 {
+        return Ok(o.terms.clone());
+    }
+    let rows = core::entries()?;
+    let mut ids: Vec<String> = vec![];
+    for term in &o.terms {
+        let i = core::find(&rows, term).map_err(|e| {
+            format!("{e}; nothing changed (`resolve` takes a note with --note \"<text>\")")
+        })?;
+        let id = core::key(&rows[i], "id");
+        if o.verb == "resolve" && rows[i]["status"] == "resolved" {
+            return Err(format!("papercut {id} is already resolved; nothing changed").into());
+        }
+        if !ids.iter().any(|known| known == id) {
+            ids.push(id.into())
+        }
+    }
+    Ok(ids)
+}
 fn run() -> Result<()> {
     let o = Options::read()?;
     if o.verb == "help" {
@@ -237,9 +261,24 @@ fn run() -> Result<()> {
             core::file(&cwd, o.files.last().map(String::as_str)).display()
         ),
         "show" => {
-            let id = o.terms.first().ok_or("show requires a papercut ID")?;
+            if o.terms.is_empty() {
+                return Err("show requires a papercut ID".into());
+            }
             let rows = core::entries()?;
-            report::show(&o, &rows[core::find(&rows, id)?])
+            let mut found = vec![];
+            for id in &o.terms {
+                found.push(&rows[core::find(&rows, id)?])
+            }
+            if o.json && found.len() > 1 {
+                println!("{:#}", json!(found))
+            } else {
+                for (i, e) in found.into_iter().enumerate() {
+                    if i > 0 {
+                        println!()
+                    }
+                    report::show(&o, e)
+                }
+            }
         }
         "list" | "search" => {
             if o.verb == "search" && o.terms.is_empty() {
@@ -256,39 +295,56 @@ fn run() -> Result<()> {
             report::top(&o, &report::select(&o, &cwd, core::entries()?, false)?, dim)
         }
         "bump" | "resolve" => {
-            let id = o
-                .terms
-                .first()
-                .ok_or_else(|| format!("{} requires a papercut ID", o.verb))?;
-            let r = lifecycle::update(id, &o)?;
+            let ids = targets(&o)?;
+            let (mut done, mut failed) = (vec![], None);
+            for id in &ids {
+                match lifecycle::update(id, &o) {
+                    Ok(r) => done.push(r),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
             if o.json {
-                println!("{r:#}")
+                match done.as_slice() {
+                    [] => {}
+                    [r] if o.terms.len() == 1 => println!("{r:#}"),
+                    _ => println!("{:#}", json!(done)),
+                }
             } else {
-                let e = &r["entry"];
-                let id = core::key(e, "id");
-                if o.verb == "bump" {
-                    println!("✓ Bumped {id} to ×{} in the global mirror", core::hits(e))
-                } else {
-                    println!("✓ Resolved {id} in the global mirror")
-                }
-                let a = r["annotated"].as_array().unwrap();
-                let m = r["missed"].as_array().unwrap();
-                for p in a {
-                    println!("  annotated {}", p.as_str().unwrap())
-                }
-                if let Some(host) = e["host"].as_str() {
-                    println!("  logged on {host}, which sees this after the next sync-peers run")
-                } else {
-                    for p in m {
-                        eprintln!(
-                            "! {id} not found in {}; pass --file <path> to annotate a moved copy",
-                            p.as_str().unwrap()
+                for r in &done {
+                    let e = &r["entry"];
+                    let id = core::key(e, "id");
+                    if o.verb == "bump" {
+                        println!("✓ Bumped {id} to ×{} in the global mirror", core::hits(e))
+                    } else {
+                        println!("✓ Resolved {id} in the global mirror")
+                    }
+                    let a = r["annotated"].as_array().unwrap();
+                    let m = r["missed"].as_array().unwrap();
+                    for p in a {
+                        println!("  annotated {}", p.as_str().unwrap())
+                    }
+                    if let Some(host) = e["host"].as_str() {
+                        println!(
+                            "  logged on {host}, which sees this after the next sync-peers run"
                         )
-                    }
-                    if a.is_empty() && m.is_empty() {
-                        println!("  no Markdown logs touched (--global-only)")
+                    } else {
+                        for p in m {
+                            eprintln!(
+                                "! {id} not found in {}; pass --file <path> to annotate a moved copy",
+                                p.as_str().unwrap()
+                            )
+                        }
+                        if a.is_empty() && m.is_empty() {
+                            println!("  no Markdown logs touched (--global-only)")
+                        }
                     }
                 }
+            }
+            if let Some(e) = failed {
+                return Err(e);
             }
         }
         "check" => {
