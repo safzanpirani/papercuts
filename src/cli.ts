@@ -53,7 +53,7 @@ List options:
       --open              only unresolved entries (default for \`list\`)
       --resolved          only resolved entries
       --any-status        both open and resolved
-  -n, --limit <n>         show at most n entries (default 20, 0 for all)
+  -n, --limit <n>         show at most n entries (default 20, or all with --json; 0 for all)
       --since <date>      only entries at or after this date/time
   -a, -m, -t, -b          filter by agent, model, tag, or subject
 
@@ -256,9 +256,14 @@ function describe(entry: Papercut): string {
   ].join("\n");
 }
 
+/** A short list for people; JSON is complete unless --limit cuts it. 0 is no limit. */
+function rowLimit(parsed: ParsedArgs): number {
+  return parsed.limit ?? (parsed.json ? 0 : 20);
+}
+
 async function runList(parsed: ParsedArgs): Promise<void> {
   const entries = await selectEntries(parsed);
-  const limit = parsed.limit ?? 20;
+  const limit = rowLimit(parsed);
   const shown = limit > 0 ? entries.slice(-limit) : entries;
 
   if (parsed.json) {
@@ -328,7 +333,7 @@ async function runTop(parsed: ParsedArgs): Promise<void> {
   }
 
   const ranked = [...counts.entries()].sort((a, b) => b[1].hits - a[1].hits || a[0].localeCompare(b[0]));
-  const limit = parsed.limit ?? 20;
+  const limit = rowLimit(parsed);
   const shown = limit > 0 ? ranked.slice(0, limit) : ranked;
 
   if (parsed.json) {
@@ -343,6 +348,9 @@ async function runTop(parsed: ParsedArgs): Promise<void> {
   console.log(`${dimension.padEnd(width)}  entries  hits`);
   for (const [key, value] of shown) {
     console.log(`${key.padEnd(width)}  ${String(value.entries).padStart(7)}  ${String(value.hits).padStart(4)}`);
+  }
+  if (ranked.length > shown.length) {
+    console.log(`(showing ${shown.length} of ${ranked.length}; use --limit 0 for all)`);
   }
 }
 

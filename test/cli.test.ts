@@ -184,3 +184,31 @@ test("resolve, bump and show act on every named ID, or change nothing when one w
   const text = await run(root, environment, "show", first, second);
   for (const id of ids) expect(text.stdout).toContain(id);
 });
+
+test("list, search and top give complete JSON and say when the text is cut", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
+  directories.push(root);
+  const environment = { HOME: root, PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl") };
+  const rows = Array.from({ length: 25 }, (_, index) => ({
+    id: (index + 1).toString(16).padStart(6, "0"),
+    timestamp: `2026-01-01T00:00:${String(index).padStart(2, "0")}.000Z`,
+    message: `Friction number ${index}`,
+    agent: "test-agent",
+    modelId: "test-model",
+    directory: root,
+    about: `tool-${index}`,
+    tags: [],
+    file: join(root, "PAPERCUTS.md"),
+  }));
+  await writeFile(environment.PAPERCUTS_GLOBAL_FILE, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+
+  for (const args of [["list"], ["search", "friction"], ["top", "about"]]) {
+    const json = await run(root, environment, ...args, "--all", "--json");
+    expect(JSON.parse(json.stdout)).toHaveLength(25);
+    const limited = await run(root, environment, ...args, "--all", "--json", "--limit", "3");
+    expect(JSON.parse(limited.stdout)).toHaveLength(3);
+    const text = await run(root, environment, ...args, "--all");
+    expect(text.stdout).toContain("(showing 20 of 25; use --limit 0 for all)");
+    expect((await run(root, environment, ...args, "--all", "--limit", "0")).stdout).not.toContain("(showing");
+  }
+});

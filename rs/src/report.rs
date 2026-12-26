@@ -107,8 +107,12 @@ pub fn show(o: &Options, e: &Json) {
     }
     println!("\n{}", key(e, "message"));
 }
+/// A short list for people; JSON is complete unless --limit cuts it. 0 is no limit.
+fn row_limit(o: &Options) -> usize {
+    o.limit.unwrap_or(if o.json { 0 } else { 20 })
+}
 pub fn list(o: &Options, rows: &[Json]) {
-    let limit = o.limit.unwrap_or(20);
+    let limit = row_limit(o);
     let shown = if limit == 0 {
         rows
     } else {
@@ -204,7 +208,8 @@ pub fn top(o: &Options, rows: &[Json], dim: &str) {
     }
     let mut ranked = counts.into_iter().collect::<Vec<_>>();
     ranked.sort_by(|(a, (_, x)), (b, (_, y))| y.total_cmp(x).then_with(|| collate(a, b)));
-    let n = o.limit.unwrap_or(20);
+    let total = ranked.len();
+    let n = row_limit(o);
     if n > 0 {
         ranked.truncate(n)
     }
@@ -227,8 +232,14 @@ pub fn top(o: &Options, rows: &[Json], dim: &str) {
         .unwrap();
     let pad = |s: &str| " ".repeat(width.saturating_sub(s.encode_utf16().count()));
     println!("{dim}{}  entries  hits", pad(dim));
-    for (s, (n, h)) in ranked {
-        println!("{s}{}  {n:>7}  {h:>4}", pad(&s))
+    for (s, (n, h)) in &ranked {
+        println!("{s}{}  {n:>7}  {h:>4}", pad(s))
+    }
+    if total > ranked.len() {
+        println!(
+            "(showing {} of {total}; use --limit 0 for all)",
+            ranked.len()
+        )
     }
 }
 pub fn all_tags(o: &Options, rows: &[Json]) {

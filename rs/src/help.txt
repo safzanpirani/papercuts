@@ -31,7 +31,7 @@ List options:
       --open              only unresolved entries (default for `list`)
       --resolved          only resolved entries
       --any-status        both open and resolved
-  -n, --limit <n>         show at most n entries (default 20, 0 for all)
+  -n, --limit <n>         show at most n entries (default 20, or all with --json; 0 for all)
       --since <date>      only entries at or after this date/time
   -a, -m, -t, -b          filter by agent, model, tag, or subject
 

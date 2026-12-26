@@ -178,6 +178,7 @@ paired(
               ["top", k, "--all", "--any-status", "--json"],
             ],
           ),
+          ["top", "tag", "--all", "--any-status", "-n", "1"],
           ["--bogus"],
           ["list", "-n", "-2"],
           ["check", "--file", "missing", "--json"],
