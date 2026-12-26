@@ -408,17 +408,16 @@ pub fn append(p: &Path, text: &str, markdown: bool) -> Result<()> {
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
-        .read(!markdown)
+        .read(true)
         .open(p)?;
-    if !markdown && f.metadata()?.len() != 0 {
+    if f.metadata()?.len() != 0 {
         let mut last = [0];
         f.seek(SeekFrom::End(-1))?;
         f.read_exact(&mut last)?;
         if last[0] != b'\n' {
             f.write_all(b"\n")?;
         }
-    }
-    if markdown && f.metadata()?.len() == 0 {
+    } else if markdown {
         f.write_all(b"# PAPERCUTS\n\nSmall, non-blocking frictions encountered by agents while working. Review this file periodically and sand them down.\n\n")?;
     }
     f.write_all(text.as_bytes())?;

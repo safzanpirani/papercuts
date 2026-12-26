@@ -305,3 +305,17 @@ test("bump and resolve report the copy of a deleted project as missed, without m
   }
   expect(JSON.parse(await readFile(environment.PAPERCUTS_GLOBAL_FILE, "utf8"))).toMatchObject({ id, status: "resolved", occurrences: 2 });
 });
+
+test("an entry added to a log without a final newline gets its own heading, which bump finds", async () => {
+  const root = await mkdtemp(join(tmpdir(), "papercuts-cli-"));
+  directories.push(root);
+  const environment = { HOME: root, PAPERCUTS_FILE: join(root, "PAPERCUTS.md"), PAPERCUTS_GLOBAL_FILE: join(root, "global.jsonl"), PAPERCUTS_DECIDE: "0" };
+  for (const [before, start] of [["last line", "last line\n## "], ["last line\n", "last line\n## "], ["", "# PAPERCUTS\n\nSmall,"]] as const) {
+    await writeFile(environment.PAPERCUTS_FILE, before);
+    const { id } = JSON.parse((await run(root, environment, "add", "--json", "some friction")).stdout) as { id: string };
+    const markdown = await readFile(environment.PAPERCUTS_FILE, "utf8");
+    expect(markdown).toStartWith(start);
+    expect(markdown).toContain(`\n## ${id} · `);
+    expect(JSON.parse((await run(root, environment, "bump", id, "--json")).stdout)).toMatchObject({ annotated: [environment.PAPERCUTS_FILE], missed: [] });
+  }
+});

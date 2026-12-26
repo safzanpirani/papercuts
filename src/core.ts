@@ -1,4 +1,4 @@
-import { appendFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink } from "node:fs/promises";
 import { existsSync, createReadStream, readFileSync, realpath as fsRealpath } from "node:fs";
 import { promisify } from "node:util";
 import { isUtf8 } from "node:buffer";
@@ -1226,8 +1226,16 @@ async function appendMarkdownLogUnlocked(file: string, text: string): Promise<vo
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const prefix = (await stat(file)).size === 0 ? HEADER : "";
-    await appendFile(file, prefix + text, "utf8");
+    const handle = await open(file, "a+");
+    try {
+      const { size } = await handle.stat();
+      const last = Buffer.alloc(1);
+      if (size) await handle.read(last, 0, 1, size - 1);
+      const prefix = size === 0 ? HEADER : last[0] === 10 ? "" : "\n";
+      await handle.writeFile(prefix + text, "utf8");
+    } finally {
+      await handle.close();
+    }
   }
 }
 
